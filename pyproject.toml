@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling>=1.26,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "codex-orchestrator-mcp"
+version = "0.1.0"
+description = "Standalone MCP server (stdio & Streamable HTTP) for orchestrating Codex App Server workers with durable SQLite state, approvals, and async webhooks"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp>=3.9,<4",
+    "mcp>=1.9,<2",
+    "uvicorn>=0.30,<1",
+]
+
+[project.optional-dependencies]
+test = [
+    "httpx>=0.27,<1",
+    "pytest>=8,<10",
+    "pytest-asyncio>=0.24,<2",
+    "ruff>=0.8,<1",
+]
+
+[project.scripts]
+codex-orchestrator-mcp = "codex_orchestrator_mcp.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["codex_orchestrator_mcp"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

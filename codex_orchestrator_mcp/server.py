@@ -1,0 +1,609 @@
+"""MCP server (stdio & Streamable HTTP) wrapping Codex Orchestrator."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import hmac
+import logging
+from collections.abc import Callable
+from typing import Any
+
+import mcp.types as types
+from mcp.server.lowlevel import Server
+from mcp.server.stdio import stdio_server
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from starlette.responses import JSONResponse
+from starlette.types import Receive, Scope, Send
+
+from . import __version__
+from .config import EnvironmentConfig, ServerConfig
+from .service import MAX_WAIT_SECONDS, Actor, Environment, Orchestrator
+from .store import Store
+from .transport import JsonRpcClient, connect_stdio, connect_websocket
+from .webhook import WebhookDispatcher
+
+logger = logging.getLogger(__name__)
+
+SERVER_INSTRUCTIONS = (
+    "Orchestrate Codex App Server workers cleanly with clear Mandates (objective, allowed paths, "
+    "and verification commands).\n"
+    "Approval review policy:\n"
+    "- When an environment runs with approvals_reviewer='auto_review', Codex's built-in reviewer "
+    "already evaluates routine in-sandbox operations automatically.\n"
+    "- Any pending interaction surfaced by codex_task was NOT auto-approved and is escalated for "
+    "the calling Coordinator agent to review.\n"
+    "- Independently inspect each pending interaction's exact command, file scope, or question "
+    "against the approved Mandate and safety boundaries: approve via codex_respond only when "
+    "bounded, safe, and strictly within scope; deny if unsafe or out of scope; escalate to the "
+    "human operator before responding if it expands privileges/sandbox or crosses high-impact "
+    "boundaries.\n"
+    "Waiting policy:\n"
+    "- Avoid tight or frequent polling loops. Use event-driven wait_seconds (up to 300s) on "
+    "codex_task, a webhook callback (HTTP mode), or the read-only CLI waiter "
+    "(`codex-orchestrator-mcp --config <cfg> --wait-task <task_id>`) as a silent background task "
+    "that exits immediately on completion or pending interaction."
+)
+
+
+async def _connect_environment(env_cfg: EnvironmentConfig) -> JsonRpcClient:
+    if env_cfg.transport == "stdio":
+        assert env_cfg.command is not None
+        client = await connect_stdio(env_cfg.command, cwd=env_cfg.cwd)
+    else:
+        assert env_cfg.url is not None
+        client = await connect_websocket(
+            env_cfg.url,
+            token_file=env_cfg.token_file,
+            private_opt_in=env_cfg.private_ws_opt_in,
+        )
+    try:
+        await client.initialize(experimental_api=(env_cfg.approvals_reviewer == "auto_review"))
+    except BaseException:
+        await client.close()
+        raise
+    return client
+
+
+class OrchestratorRuntime:
+    """Manages SQLite store, Codex App Server connections, recovery, reconnects, and webhooks."""
+
+    def __init__(
+        self,
+        config: ServerConfig,
+        *,
+        connector: Callable[[EnvironmentConfig], Any] | None = None,
+    ):
+        self.config = config
+        self._connector = connector or _connect_environment
+        self.store: Store | None = None
+        self.webhook: WebhookDispatcher | None = None
+        self.orchestrator: Orchestrator | None = None
+        self._env_configs: dict[str, EnvironmentConfig] = {}
+        self._watchers: set[asyncio.Task[Any]] = set()
+        self._stopping = False
+
+    async def start(self) -> Orchestrator:
+        self._stopping = False
+        self.store = Store(self.config.database)
+        if self.config.webhook:
+            self.webhook = WebhookDispatcher(self.config.webhook)
+        environments: dict[str, Environment] = {}
+        connected_clients: list[JsonRpcClient] = []
+        try:
+            for env_cfg in self.config.environments:
+                client = await self._connector(env_cfg)
+                connected_clients.append(client)
+                self._env_configs[env_cfg.name] = env_cfg
+                environments[env_cfg.name] = Environment(
+                    name=env_cfg.name,
+                    client=client,
+                    workspaces=dict(env_cfg.workspaces),
+                    admins=set(env_cfg.admins),
+                    allowlist=set(env_cfg.allowlist),
+                    sandbox=env_cfg.sandbox,
+                    approval=env_cfg.approval,
+                    approvals_reviewer=env_cfg.approvals_reviewer,
+                    host_label=env_cfg.host_label,
+                    transport_kind=env_cfg.transport,
+                )
+            on_event = self.webhook.enqueue if self.webhook else None
+            self.orchestrator = Orchestrator(self.store, environments, on_event=on_event)
+            await self.orchestrator.recover()
+            for name in environments:
+                watcher = asyncio.create_task(self._watch_environment(name))
+                self._watchers.add(watcher)
+                watcher.add_done_callback(self._watchers.discard)
+            return self.orchestrator
+        except BaseException:
+            for client in connected_clients:
+                await client.close()
+            if self.webhook:
+                await self.webhook.close()
+            if self.store:
+                self.store.close()
+            raise
+
+    async def _watch_environment(self, name: str) -> None:
+        backoff = 1.0
+        while not self._stopping and self.orchestrator:
+            env = self.orchestrator.environments.get(name)
+            if env is None:
+                return
+            await env.client.wait_closed()
+            if self._stopping:
+                return
+            logger.warning("Codex environment %s disconnected; scheduling reconnect", name)
+            self.orchestrator.mark_disconnected(name)
+            env_cfg = self._env_configs[name]
+            while not self._stopping:
+                await asyncio.sleep(backoff)
+                try:
+                    client = await self._connector(env_cfg)
+                    await self.orchestrator.replace_client(name, client)
+                    await self.orchestrator.recover(name)
+                    logger.info("Reconnected Codex environment %s", name)
+                    backoff = 1.0
+                    break
+                except Exception as exc:
+                    logger.warning("Reconnect failed for %s: %s", name, exc)
+                    backoff = min(backoff * 2.0, 30.0)
+
+    async def stop(self) -> None:
+        self._stopping = True
+        for watcher in list(self._watchers):
+            watcher.cancel()
+        if self._watchers:
+            await asyncio.gather(*list(self._watchers), return_exceptions=True)
+        if self.orchestrator:
+            await self.orchestrator.close()
+        if self.webhook:
+            await self.webhook.close()
+        if self.store:
+            self.store.close()
+
+
+def _tool_definitions(*, allow_interaction_responses: bool) -> list[types.Tool]:
+    env_prop = {
+        "type": "string",
+        "minLength": 1,
+        "description": "Configured Codex App Server environment name.",
+    }
+    task_prop = {
+        "type": "string",
+        "minLength": 1,
+        "description": "Owned task UUID returned by codex_submit.",
+    }
+    tools = [
+        types.Tool(
+            name="codex_environments",
+            description=(
+                "List authorized Codex App Server environments, connection status, "
+                "workspace aliases, and effective sandbox/approval/reviewer policy."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+        ),
+        types.Tool(
+            name="codex_submit",
+            description=(
+                "Dispatch a task to a configured Codex App Server environment and workspace alias. "
+                "Include a clear objective, allowed scope, and verification criteria (Mandate). "
+                "Use mode='resume' with an owned thread_id to continue an existing thread. "
+                "Optionally set wait_seconds (0-300) to wait for completion or a pending "
+                "interaction, or 0 to return immediately with the task ID."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "env": env_prop,
+                    "workspace": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Configured workspace alias on the Codex host.",
+                    },
+                    "text": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 32000,
+                        "description": "Task objective, scope constraints, and verification steps.",
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["new", "resume"],
+                        "default": "new",
+                    },
+                    "thread_id": {
+                        "type": "string",
+                        "description": "Owned native thread ID (required when mode='resume').",
+                    },
+                    "request_key": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Optional idempotency key to prevent duplicate submission.",
+                    },
+                    "wait_seconds": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": MAX_WAIT_SECONDS,
+                        "default": 0,
+                        "description": (
+                            "Optional seconds to wait for completion or interaction (0-300)."
+                        ),
+                    },
+                },
+                "required": ["env", "workspace", "text"],
+                "additionalProperties": False,
+            },
+        ),
+        types.Tool(
+            name="codex_task",
+            description=(
+                "Read an owned Codex task's status, final output, native evidence "
+                "(plan, diff, tokenUsage, commandExecutions), paginated events, and pending "
+                "interactions. Optionally wait up to 300 seconds (event-driven, returns early "
+                "on completion or pending interaction). Any surfaced pending interaction was "
+                "escalated past auto_review and must be reviewed by the calling Coordinator."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "env": env_prop,
+                    "task_id": task_prop,
+                    "wait_seconds": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": MAX_WAIT_SECONDS,
+                        "default": 0,
+                    },
+                    "cursor": {"type": "integer", "minimum": 0, "default": 0},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
+                    "interaction_offset": {"type": "integer", "minimum": 0, "default": 0},
+                },
+                "required": ["env", "task_id"],
+                "additionalProperties": False,
+            },
+        ),
+        types.Tool(
+            name="codex_sessions",
+            description="List this actor's owned Codex threads and recent tasks in an environment.",
+            inputSchema={
+                "type": "object",
+                "properties": {"env": env_prop},
+                "required": ["env"],
+                "additionalProperties": False,
+            },
+        ),
+        types.Tool(
+            name="codex_cancel",
+            description="Request cancellation of a queued or active owned Codex task.",
+            inputSchema={
+                "type": "object",
+                "properties": {"env": env_prop, "task_id": task_prop},
+                "required": ["env", "task_id"],
+                "additionalProperties": False,
+            },
+        ),
+        types.Tool(
+            name="codex_steer",
+            description="Send steering input to the currently active turn of an owned Codex task.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "env": env_prop,
+                    "task_id": task_prop,
+                    "text": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 16000,
+                        "description": "Additional instructions for the active turn.",
+                    },
+                },
+                "required": ["env", "task_id", "text"],
+                "additionalProperties": False,
+            },
+        ),
+    ]
+    if allow_interaction_responses:
+        tools.append(
+            types.Tool(
+                name="codex_respond",
+                description=(
+                    "Respond to a pending Codex approval, user question, or MCP form interaction "
+                    "for an owned task. Routine in-sandbox approvals are handled by auto_review; "
+                    "review escalated interactions against the Mandate and safety boundaries "
+                    "before approving, denying, or escalating to the human operator."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "env": env_prop,
+                        "task_id": task_prop,
+                        "interaction_id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "Pending interaction UUID from codex_task.",
+                        },
+                        "action": {
+                            "type": "string",
+                            "enum": ["approve", "deny", "answer"],
+                        },
+                        "decision": {
+                            "type": "string",
+                            "enum": ["accept", "acceptForSession", "decline", "cancel"],
+                            "description": "Explicit approval decision for command/file approvals.",
+                        },
+                        "answers": {
+                            "type": "object",
+                            "description": "Map of questionId -> answer(s) for requestUserInput.",
+                        },
+                        "content": {
+                            "type": "object",
+                            "description": "Form fields for MCP elicitation accept.",
+                        },
+                    },
+                    "required": ["env", "task_id", "interaction_id", "action"],
+                    "additionalProperties": False,
+                },
+            )
+        )
+    return tools
+
+
+def build_mcp_server(
+    get_orchestrator: Callable[[], Orchestrator],
+    actor: Actor,
+    *,
+    allow_interaction_responses: bool = False,
+) -> Server:
+    server = Server(
+        "codex-orchestrator-mcp",
+        version=__version__,
+        instructions=SERVER_INSTRUCTIONS,
+    )
+    tools = _tool_definitions(allow_interaction_responses=allow_interaction_responses)
+
+    @server.list_tools()
+    async def list_tools() -> list[types.Tool]:
+        return tools
+
+    @server.call_tool(validate_input=True)
+    async def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        orch = get_orchestrator()
+        if name == "codex_environments":
+            return {"environments": orch.list_environments(actor)}
+
+        if name == "codex_submit":
+            mode = str(arguments.get("mode", "new"))
+            thread_id = arguments.get("thread_id") or None
+            request_key = arguments.get("request_key") or None
+            wait_seconds = float(arguments.get("wait_seconds", 0))
+            task = await orch.submit(
+                arguments["env"],
+                arguments["workspace"],
+                arguments["text"],
+                actor,
+                mode=mode,
+                thread_id=thread_id,
+                request_key=request_key,
+            )
+            if wait_seconds > 0:
+                return await orch.wait_task(
+                    arguments["env"],
+                    task["id"],
+                    actor,
+                    wait_seconds=wait_seconds,
+                )
+            return orch.task_view(arguments["env"], task["id"], actor)
+
+        if name == "codex_task":
+            return await orch.wait_task(
+                arguments["env"],
+                arguments["task_id"],
+                actor,
+                wait_seconds=float(arguments.get("wait_seconds", 0)),
+                cursor=int(arguments.get("cursor", 0)),
+                limit=int(arguments.get("limit", 20)),
+                interaction_offset=int(arguments.get("interaction_offset", 0)),
+            )
+
+        if name == "codex_sessions":
+            return {"sessions": orch.sessions(arguments["env"], actor)}
+
+        if name == "codex_cancel":
+            await orch.act(arguments["env"], arguments["task_id"], actor, "cancel")
+            return orch.task_view(arguments["env"], arguments["task_id"], actor)
+
+        if name == "codex_steer":
+            task = orch.task_view(arguments["env"], arguments["task_id"], actor)
+            if not task.get("turn_id"):
+                raise ValueError("task has no active turn to steer")
+            await orch.act(
+                arguments["env"],
+                arguments["task_id"],
+                actor,
+                "steer",
+                {
+                    "expectedTurnId": task["turn_id"],
+                    "input": [{"type": "text", "text": arguments["text"]}],
+                },
+            )
+            return orch.task_view(arguments["env"], arguments["task_id"], actor)
+
+        if name == "codex_respond":
+            if not allow_interaction_responses:
+                raise PermissionError("interaction responses are disabled by server configuration")
+            payload: dict[str, Any] = {"interactionId": arguments["interaction_id"]}
+            if "decision" in arguments:
+                payload["decision"] = arguments["decision"]
+            if "answers" in arguments:
+                payload["answers"] = arguments["answers"]
+            if "content" in arguments:
+                payload["content"] = arguments["content"]
+            await orch.act(
+                arguments["env"],
+                arguments["task_id"],
+                actor,
+                arguments["action"],
+                payload,
+            )
+            return orch.task_view(arguments["env"], arguments["task_id"], actor)
+
+        raise ValueError(f"unknown tool: {name}")
+
+    return server
+
+
+def _digest(value: str) -> bytes:
+    return hashlib.sha256(value.encode("utf-8")).digest()
+
+
+class _BearerAuthApp:
+    """ASGI wrapper enforcing constant-time Bearer token authentication on /mcp."""
+
+    def __init__(self, inner: Any, token: str | None):
+        self._inner = inner
+        self._expected_digest = _digest(f"Bearer {token}") if token else None
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._inner(scope, receive, send)
+            return
+        if self._expected_digest is not None:
+            headers = {k.lower(): v for k, v in scope.get("headers", [])}
+            auth = headers.get(b"authorization", b"").decode("latin-1")
+            if not hmac.compare_digest(_digest(auth), self._expected_digest):
+                response = JSONResponse(
+                    {"error": "Unauthorized"},
+                    status_code=401,
+                    headers={"Cache-Control": "no-store"},
+                )
+                await response(scope, receive, send)
+                return
+
+        async def send_no_store(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                if not any(k.lower() == b"cache-control" for k, _ in headers):
+                    headers.append((b"cache-control", b"no-store"))
+                message["headers"] = headers
+            await send(message)
+
+        await self._inner(scope, receive, send_no_store)
+
+
+def create_http_app(
+    runtime: OrchestratorRuntime,
+    *,
+    bearer_token: str | None,
+    stateless: bool = False,
+    json_response: bool = False,
+) -> Any:
+    def _get_orch() -> Orchestrator:
+        if runtime.orchestrator is None:
+            raise RuntimeError("orchestrator runtime is not started")
+        return runtime.orchestrator
+
+    mcp_server = build_mcp_server(
+        _get_orch,
+        runtime.config.default_actor,
+        allow_interaction_responses=runtime.config.allow_interaction_responses,
+    )
+    session_manager = StreamableHTTPSessionManager(
+        app=mcp_server,
+        json_response=json_response,
+        stateless=stateless,
+    )
+
+    async def _handle_mcp(scope: Scope, receive: Receive, send: Send) -> None:
+        await session_manager.handle_request(scope, receive, send)
+
+    protected_mcp = _BearerAuthApp(_handle_mcp, bearer_token)
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "lifespan":
+            async with contextlib.AsyncExitStack() as stack:
+                started = False
+                while True:
+                    message = await receive()
+                    msg_type = message["type"]
+                    if msg_type == "lifespan.startup":
+                        try:
+                            await runtime.start()
+                            await stack.enter_async_context(session_manager.run())
+                            started = True
+                            await send({"type": "lifespan.startup.complete"})
+                        except BaseException as exc:
+                            await send({"type": "lifespan.startup.failed", "message": str(exc)})
+                            return
+                    elif msg_type == "lifespan.shutdown":
+                        try:
+                            await stack.aclose()
+                        finally:
+                            if started:
+                                await runtime.stop()
+                        await send({"type": "lifespan.shutdown.complete"})
+                        return
+            return
+
+        if scope["type"] != "http":
+            return
+
+        path = scope.get("path", "")
+        method = scope.get("method", "")
+        if path == "/healthz" and method == "GET":
+            if runtime.orchestrator is None:
+                resp = JSONResponse(
+                    {"status": "starting"},
+                    status_code=503,
+                    headers={"Cache-Control": "no-store"},
+                )
+            else:
+                envs = {
+                    name: {"connected": not env.client.is_closed}
+                    for name, env in runtime.orchestrator.environments.items()
+                }
+                resp = JSONResponse(
+                    {"status": "ready", "version": __version__, "environments": envs},
+                    headers={"Cache-Control": "no-store"},
+                )
+            await resp(scope, receive, send)
+            return
+
+        if path in {"/mcp", "/mcp/"}:
+            await protected_mcp(scope, receive, send)
+            return
+
+        resp = JSONResponse(
+            {"error": "Not found"},
+            status_code=404,
+            headers={"Cache-Control": "no-store"},
+        )
+        await resp(scope, receive, send)
+
+    return app
+
+
+async def run_stdio_server(runtime: OrchestratorRuntime) -> None:
+    await runtime.start()
+    try:
+        assert runtime.orchestrator is not None
+        orch = runtime.orchestrator
+        mcp_server = build_mcp_server(
+            lambda: orch,
+            runtime.config.default_actor,
+            allow_interaction_responses=runtime.config.allow_interaction_responses,
+        )
+        async with stdio_server() as (read_stream, write_stream):
+            await mcp_server.run(
+                read_stream,
+                write_stream,
+                mcp_server.create_initialization_options(),
+            )
+    finally:
+        await runtime.stop()
