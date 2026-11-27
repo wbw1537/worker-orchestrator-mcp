@@ -89,13 +89,15 @@ class JsonRpcClient:
         fut = asyncio.get_running_loop().create_future()
         self._pending[ident] = fut
         try:
-            await self._send({"id": ident, "method": method, "params": params or {}})
+            await self._send(
+                {"jsonrpc": "2.0", "id": ident, "method": method, "params": params or {}}
+            )
             return await asyncio.wait_for(fut, timeout)
         finally:
             self._pending.pop(ident, None)
 
     async def notify(self, method: str, params: Any = None) -> None:
-        await self._send({"method": method, "params": params or {}})
+        await self._send({"jsonrpc": "2.0", "method": method, "params": params or {}})
 
     async def _read_loop(self) -> None:
         error: BaseException = RpcError("transport closed")
@@ -119,6 +121,7 @@ class JsonRpcClient:
                     if len(self._dispatch) >= MAX_PENDING:
                         await self._send(
                             {
+                                "jsonrpc": "2.0",
                                 "id": msg["id"],
                                 "error": {
                                     "code": -32000,
@@ -163,9 +166,11 @@ class JsonRpcClient:
                 if accepts_id
                 else handler(msg["method"], msg.get("params"))
             )
-            await self._send({"id": msg["id"], "result": result})
+            await self._send({"jsonrpc": "2.0", "id": msg["id"], "result": result})
         except Exception as exc:
-            await self._send({"id": msg["id"], "error": {"code": -32000, "message": str(exc)}})
+            await self._send(
+                {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": str(exc)}}
+            )
 
     async def wait_closed(self) -> None:
         await self._closed.wait()

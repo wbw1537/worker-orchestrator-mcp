@@ -8,9 +8,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .backends import VALID_ACP_MODES, VALID_BACKENDS
 from .service import VALID_APPROVALS, VALID_REVIEWERS, VALID_SANDBOXES, Actor
 from .transport import read_secret_file
 from .webhook import WebhookConfig
+
+VALID_TOOL_PREFIXES = {"codex", "worker"}
 
 
 @dataclass(frozen=True)
@@ -18,6 +21,7 @@ class EnvironmentConfig:
     name: str
     transport: str
     workspaces: dict[str, str]
+    backend: str = "codex"
     url: str | None = None
     command: list[str] | None = None
     cwd: str | None = None
@@ -29,6 +33,8 @@ class EnvironmentConfig:
     sandbox: str = "workspace-write"
     approval: str = "on-request"
     approvals_reviewer: str = "user"
+    default_mode: str | None = None
+    default_model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -42,6 +48,7 @@ class ServerConfig:
     http_bearer_token_file: str | None = None
     http_bearer_token: str | None = None
     webhook: WebhookConfig | None = None
+    tool_prefix: str = "codex"
 
     def resolve_http_token(self) -> str | None:
         token = os.environ.get("CODEX_MCP_BEARER_TOKEN") or self.http_bearer_token
@@ -100,6 +107,10 @@ def load_config(path: str | Path) -> ServerConfig:
             raise ValueError(f"invalid or duplicate environment name: {name!r}")
         seen.add(name)
 
+        backend = str(item.get("backend", "codex")).strip().lower()
+        if backend not in VALID_BACKENDS:
+            raise ValueError(f"unsupported backend {backend!r} in environment {name}")
+
         transport = str(item.get("transport", "websocket"))
         if transport not in {"websocket", "stdio"}:
             raise ValueError(f"unsupported transport {transport!r} in environment {name}")
@@ -135,6 +146,16 @@ def load_config(path: str | Path) -> ServerConfig:
         if reviewer not in VALID_REVIEWERS:
             raise ValueError(f"unsupported approvals_reviewer {reviewer!r} in environment {name}")
 
+        default_mode = item.get("default_mode")
+        if default_mode is not None:
+            if not isinstance(default_mode, str) or default_mode not in VALID_ACP_MODES:
+                raise ValueError(f"unsupported default_mode {default_mode!r} in environment {name}")
+        default_model = item.get("default_model")
+        if default_model is not None:
+            if not isinstance(default_model, str) or not default_model.strip():
+                raise ValueError(f"invalid default_model in environment {name}")
+            default_model = default_model.strip()
+
         admins = [str(x) for x in item.get("admins", [])]
         allowlist = [str(x) for x in item.get("allowlist", [])]
         # Ensure recovery recognizes the configured operator actor when ACL lists are left empty.
@@ -144,6 +165,7 @@ def load_config(path: str | Path) -> ServerConfig:
         envs.append(
             EnvironmentConfig(
                 name=name,
+                backend=backend,
                 transport=transport,
                 workspaces=clean_workspaces,
                 url=url,
@@ -157,6 +179,8 @@ def load_config(path: str | Path) -> ServerConfig:
                 sandbox=sandbox,
                 approval=approval,
                 approvals_reviewer=reviewer,
+                default_mode=default_mode,
+                default_model=default_model,
             )
         )
 
@@ -175,6 +199,11 @@ def load_config(path: str | Path) -> ServerConfig:
         )
         webhook_cfg.validate()
 
+    tool_prefix = str(raw.get("tool_prefix", "codex")).strip()
+    if tool_prefix not in VALID_TOOL_PREFIXES:
+        allowed = sorted(VALID_TOOL_PREFIXES)
+        raise ValueError(f"unsupported tool_prefix {tool_prefix!r}; expected one of {allowed}")
+
     return ServerConfig(
         database=database,
         environments=tuple(envs),
@@ -183,4 +212,5 @@ def load_config(path: str | Path) -> ServerConfig:
         http_bearer_token_file=raw.get("http_bearer_token_file"),
         http_bearer_token=raw.get("http_bearer_token"),
         webhook=webhook_cfg,
+        tool_prefix=tool_prefix,
     )

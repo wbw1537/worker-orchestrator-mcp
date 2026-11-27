@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "codex-orchestrator-mcp"
-version = "0.1.0"
-description = "Standalone MCP server (stdio & Streamable HTTP) for orchestrating Codex App Server workers with durable SQLite state, approvals, and async webhooks"
+version = "0.2.0"
+description = "Standalone MCP server (stdio & Streamable HTTP) for orchestrating Codex App Server and Antigravity ACP/AGY workers with durable SQLite state, approvals, and async webhooks"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

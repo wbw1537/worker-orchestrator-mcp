@@ -1,30 +1,35 @@
-# Codex Orchestrator MCP
+# Worker Orchestrator MCP (`codex-orchestrator-mcp`)
 
-Standalone [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for orchestrating native OpenAI **Codex App Server** workers (`codex app-server`), supporting both **stdio** (for local AI clients) and **Streamable HTTP** (for remote services).
+Standalone [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for orchestrating pluggable coding and reasoning workers — native OpenAI **Codex App Server** (`codex app-server`) and **Antigravity / ACP v1** (`agy acp`) — via a unified `BackendAdapter` interface over **stdio** (for local AI clients) and **Streamable HTTP** (for remote services).
 
 ## Features
 
+- **Pluggable Multi-Backend Architecture (`BackendAdapter`)**:
+  - `backend: "codex"` (default): OpenAI Codex App Server JSON-RPC protocol with `cwd`/`sandbox`/`approvalPolicy`/`approvalsReviewer` verification, `auto_review` (`guardian_subagent`), mid-turn `steer`, and native turn history recovery.
+  - `backend: "agy"` / `"acp"`: Agent Client Protocol (ACP v1) JSON-RPC 2.0 over stdio or an authenticated WebSocket bridge, supporting `session/new`, `session/resume`/`session/load`, `session/set_mode` (`default`, `accept-edits`, `auto`, `plan`), `session/set_model`, streaming `session/update` (`agent_message_chunk`, `plan`, `tool_call`/`tool_call_update` evidence), `session/cancel`, and `session/request_permission` approvals.
+  - Configurable `tool_prefix`: `"codex"` (default for backward compatibility) or `"worker"` (`worker_environments`, `worker_submit`, `worker_task`, `worker_sessions`, `worker_cancel`, `worker_steer`, `worker_respond`).
 - **Dual MCP Transports**:
   - `stdio`: Direct local integration for Antigravity / IDEs (all logs go strictly to `stderr`).
   - `streamable-http` (`/mcp`, zero trailing-slash redirects): Mandatory constant-time Bearer token authentication, `GET /healthz`, `Cache-Control: no-store`.
 - **Durable Orchestration**:
   - SQLite WAL store for tasks, native events, interactions, and outbox.
-  - Per-workspace serialization locks, idempotent `request_key` deduplication, policy verification (`cwd`, `sandbox`, `approvalPolicy`, `approvalsReviewer`), and automatic reconnect + history reconciliation.
-  - Supports both `"user"` and `"auto_review"` (`guardian_subagent`) native reviewers.
+  - Per-workspace serialization locks, idempotent `request_key` deduplication, policy verification, and automatic reconnect + history reconciliation.
 - **Async Trigger Webhooks**:
-  - Optional fire-and-forget webhook delivery on `ticket.completed`, `ticket.failed`, `ticket.interrupted`, and `ticket.interaction_required` with Bearer auth and bounded retries. Webhook failure never blocks task execution.
+  - Optional fire-and-forget webhook delivery on `ticket.completed`, `ticket.failed`, `ticket.interrupted`, and `ticket.interaction_required` (`source: "codex"` or `"agy"`/`"acp"`) with Bearer auth and bounded retries. Webhook failure never blocks task execution.
 
 ## Exposed MCP Tools
 
+With `tool_prefix: "codex"` (default) or `tool_prefix: "worker"` (shown below as `{prefix}`):
+
 | Tool | Purpose |
 |---|---|
-| `codex_environments` | List authorized environments, connection state, workspace aliases, and policy |
-| `codex_submit` | Dispatch a `new` or `resume` task with optional `request_key` and `wait_seconds` (0–30) |
-| `codex_task` | Read status, `finalText`, `nativeEvidence` (plan/diff/usage/commands), events, and pending interactions |
-| `codex_sessions` | List owned threads and recent tasks |
-| `codex_cancel` | Cancel a queued or active turn |
-| `codex_steer` | Send steering instructions to an active turn |
-| `codex_respond` | Approve, deny, or answer a pending interaction (enabled only when `allow_interaction_responses: true`) |
+| `{prefix}_environments` | List authorized environments, backend type, connection state, workspace aliases, and policy |
+| `{prefix}_submit` | Dispatch a `new` or `resume` task with optional `model`, `execution_mode`, `request_key`, and `wait_seconds` (0–300) |
+| `{prefix}_task` | Read status, `finalText`, `nativeEvidence` (plan/diff/usage/commands/toolCalls), events, and pending interactions |
+| `{prefix}_sessions` | List owned threads/sessions and recent tasks |
+| `{prefix}_cancel` | Cancel a queued or active turn |
+| `{prefix}_steer` | Send steering instructions to an active Codex turn |
+| `{prefix}_respond` | Approve, deny, or answer a pending interaction (enabled only when `allow_interaction_responses: true`) |
 
 ## Quickstart
 

@@ -28,7 +28,8 @@ class Store:
           result TEXT, error TEXT, created REAL NOT NULL, updated REAL NOT NULL,
           mode TEXT NOT NULL DEFAULT 'new', parent_thread_id TEXT,
           thread_start_phase TEXT NOT NULL DEFAULT 'not_started',
-          turn_start_phase TEXT NOT NULL DEFAULT 'not_started');
+          turn_start_phase TEXT NOT NULL DEFAULT 'not_started',
+          model TEXT, execution_mode TEXT);
         CREATE UNIQUE INDEX IF NOT EXISTS task_request_dedupe
           ON tasks(env,actor,request_key) WHERE request_key IS NOT NULL;
         CREATE TABLE IF NOT EXISTS interactions(
@@ -49,6 +50,8 @@ class Store:
             "parent_thread_id": "TEXT",
             "thread_start_phase": "TEXT NOT NULL DEFAULT 'not_started'",
             "turn_start_phase": "TEXT NOT NULL DEFAULT 'not_started'",
+            "model": "TEXT",
+            "execution_mode": "TEXT",
         }.items():
             if name not in task_columns:
                 self.db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
@@ -71,6 +74,8 @@ class Store:
         request_key: str | None,
         mode: str = "new",
         parent_thread_id: str | None = None,
+        model: str | None = None,
+        execution_mode: str | None = None,
     ) -> dict[str, Any]:
         if request_key:
             old = self.db.execute(
@@ -83,8 +88,8 @@ class Store:
         self.db.execute(
             """INSERT INTO tasks
             (id,request_key,env,actor,platform,umo,cid,workspace,thread_id,turn_id,status,input,
-             result,error,created,updated,mode,parent_thread_id)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+             result,error,created,updated,mode,parent_thread_id,model,execution_mode)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 task_id,
                 request_key,
@@ -104,6 +109,8 @@ class Store:
                 now,
                 mode,
                 parent_thread_id,
+                model,
+                execution_mode,
             ),
         )
         return self.task(task_id)  # type: ignore[return-value]

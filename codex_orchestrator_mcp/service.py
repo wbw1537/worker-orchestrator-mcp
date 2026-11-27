@@ -12,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from .backends import VALID_ACP_MODES, BackendAdapter, get_backend_adapter
 from .bounds import bounded_text, bounded_value
 from .store import Store
 from .transport import JsonRpcClient
@@ -48,14 +49,21 @@ class Environment:
     name: str
     client: JsonRpcClient
     workspaces: dict[str, str]
+    backend: str = "codex"
     admins: set[str] = field(default_factory=set)
     allowlist: set[str] = field(default_factory=set)
     sandbox: str = "workspace-write"
     approval: str = "on-request"
     approvals_reviewer: str = "user"
+    default_mode: str | None = None
+    default_model: str | None = None
     host_label: str | None = None
     transport_kind: str = "websocket"
     generation: int = 1
+
+    @property
+    def adapter(self) -> BackendAdapter:
+        return get_backend_adapter(self.backend)
 
 
 class Orchestrator:
@@ -131,20 +139,12 @@ class Orchestrator:
         for env in self.environments.values():
             if not self._allowed(env, actor):
                 continue
-            execution: dict[str, Any] = {
-                "transport": env.transport_kind,
-                "connected": not env.client.is_closed,
-                "sandbox": env.sandbox,
-                "approval": env.approval,
-                "approvalsReviewer": env.approvals_reviewer,
-            }
-            if env.host_label:
-                execution["configuredHost"] = env.host_label
             items.append(
                 {
                     "name": env.name,
+                    "backend": env.backend,
                     "workspaces": sorted(env.workspaces.keys()),
-                    "execution": execution,
+                    "execution": env.adapter.describe_execution(env),
                 }
             )
         return items
@@ -159,6 +159,8 @@ class Orchestrator:
         mode: str = "new",
         thread_id: str | None = None,
         request_key: str | None = None,
+        model: str | None = None,
+        execution_mode: str | None = None,
     ) -> dict[str, Any]:
         env = self._check(env_name, actor)
         if not text.strip() or len(text) > 32000 or mode not in {"new", "resume", "queue"}:
@@ -169,6 +171,13 @@ class Orchestrator:
             raise ValueError("resume requires an owned thread")
         if thread_id and mode != "resume":
             raise ValueError("thread_id is valid only with explicit resume mode")
+        if model is not None:
+            if not isinstance(model, str) or not model.strip() or len(model) > 128:
+                raise ValueError("invalid model override")
+            model = model.strip()
+        if execution_mode is not None:
+            if not isinstance(execution_mode, str) or execution_mode not in VALID_ACP_MODES:
+                raise ValueError(f"unsupported execution_mode: {execution_mode!r}")
         if thread_id:
             owned = self.store.db.execute(
                 "SELECT 1 FROM tasks WHERE env=? AND actor=? AND cid=? "
@@ -188,6 +197,8 @@ class Orchestrator:
             request_key=request_key,
             mode="new" if mode == "queue" else mode,
             parent_thread_id=thread_id,
+            model=model,
+            execution_mode=execution_mode,
         )
         if task["status"] != "submitted" or task["thread_id"] or task["id"] in self._scheduled:
             return task
@@ -200,7 +211,17 @@ class Orchestrator:
             self._reservation_events[(env_name, workspace)] = reservation_event
         if not reservation_event.is_set() or lock.locked():
             self.store.update(task["id"], status="queued")
-        work = self._run(task["id"], env, actor, workspace, mode, thread_id, lock)
+        work = self._run(
+            task["id"],
+            env,
+            actor,
+            workspace,
+            mode,
+            thread_id,
+            lock,
+            model=model,
+            execution_mode=execution_mode,
+        )
         job = asyncio.create_task(work)
         self._tasks.add(job)
         job.add_done_callback(self._tasks.discard)
@@ -244,7 +265,11 @@ class Orchestrator:
         mode: str,
         thread_id: str | None,
         lock: asyncio.Lock,
+        *,
+        model: str | None = None,
+        execution_mode: str | None = None,
     ) -> None:
+        _ = actor
         key = (env.name, workspace)
         reservation = self._reservation_events.get(key)
         if reservation is None:
@@ -260,111 +285,16 @@ class Orchestrator:
                 return
             self.store.update(task_id, status="running")
             try:
-                if mode == "resume":
-                    try:
-                        value = await env.client.request(
-                            "thread/resume",
-                            {
-                                "threadId": thread_id,
-                                "cwd": env.workspaces[workspace],
-                                "approvalPolicy": env.approval,
-                                "approvalsReviewer": env.approvals_reviewer,
-                                "sandbox": env.sandbox,
-                            },
-                            timeout=30,
-                        )
-                    except Exception as exc:
-                        self._fail_without_turn(task_id, f"owned thread resume failed: {exc}")
-                        return
-                    tid = value.get("thread", {}).get("id") if isinstance(value, dict) else None
-                    if tid != thread_id or not self._effective_policy_matches(
-                        value, env, workspace
-                    ):
-                        self._fail_without_turn(
-                            task_id, "resumed thread identity or effective policy mismatch"
-                        )
-                        return
-                    thread_status = value.get("thread", {}).get("status", {}).get("type")
-                    if thread_status != "idle":
-                        self._fail_without_turn(
-                            task_id, "owned native thread is active or unavailable"
-                        )
-                        return
-                else:
-                    self.store.update(task_id, thread_start_phase="dispatching")
-                    try:
-                        value = await env.client.request(
-                            "thread/start",
-                            {
-                                "cwd": env.workspaces[workspace],
-                                "approvalPolicy": env.approval,
-                                "approvalsReviewer": env.approvals_reviewer,
-                                "sandbox": env.sandbox,
-                            },
-                            timeout=30,
-                        )
-                    except Exception as exc:
-                        self._uncertain[key] = task_id
-                        self._reservation_events.setdefault(key, asyncio.Event()).clear()
-                        self.store.update(task_id, status="submission_unknown", error=str(exc))
-                        return
-                    tid = value.get("thread", {}).get("id") if isinstance(value, dict) else None
-                    if not tid:
-                        self.store.update(
-                            task_id,
-                            status="submission_unknown",
-                            error="thread/start response missing id",
-                        )
-                        return
-                    if not self._effective_policy_matches(value, env, workspace):
-                        self._fail_without_turn(
-                            task_id, "native effective cwd/policy differs from configured policy"
-                        )
-                        return
-                self.store.update(task_id, thread_id=tid)
-                self._listeners[(env.name, tid)] = task_id
-                waiter = asyncio.get_running_loop().create_future()
-                self._completion[task_id] = waiter
-                current_before_turn = self.store.task(task_id)
-                if current_before_turn and current_before_turn["status"] in {
-                    "completed",
-                    "failed",
-                    "interrupted",
-                }:
-                    self._completion.pop(task_id, None)
-                    return
-                self.store.update(task_id, turn_start_phase="dispatching")
-                try:
-                    turns = await env.client.request(
-                        "turn/start",
-                        {
-                            "threadId": tid,
-                            "clientUserMessageId": task_id,
-                            "input": [{"type": "text", "text": task["input"]}],
-                        },
-                        timeout=45,
-                    )
-                except Exception as exc:
-                    self._uncertain[key] = task_id
-                    self._reservation_events.setdefault(key, asyncio.Event()).clear()
-                    self.store.update(task_id, status="submission_unknown", error=str(exc))
-                    self._completion.pop(task_id, None)
-                    return
-                turn = turns.get("turn", {}) if isinstance(turns, dict) else {}
-                turn_id = turn.get("id")
-                self.store.update(task_id, turn_id=turn_id, turn_start_phase="confirmed")
-                current = self.store.task(task_id)
-                if current and current["status"] not in {"completed", "failed", "interrupted"}:
-                    self.store.update(task_id, status="running")
-                for method, params in self._early_events.pop(task_id, []):
-                    event_turn_id = params.get("turnId") or params.get("turn", {}).get("id")
-                    if event_turn_id == turn_id:
-                        await self._notification(env, method, params)
-                if turn.get("status") in {"completed", "failed", "interrupted"}:
-                    self._finish(task_id, turn)
-                elif not waiter.done():
-                    await waiter
-                self._completion.pop(task_id, None)
+                await env.adapter.run_task(
+                    self,
+                    task_id,
+                    env,
+                    workspace,
+                    mode,
+                    thread_id,
+                    model=model,
+                    execution_mode=execution_mode,
+                )
             except Exception as exc:
                 self.store.update(task_id, status="submission_unknown", error=str(exc))
 
@@ -372,15 +302,18 @@ class Orchestrator:
         self.store.update(task_id, status="failed", error=error)
         current = self.store.task(task_id)
         if current:
+            env = self.environments.get(current["env"])
+            source = env.adapter.webhook_source if env else "codex"
             self._emit_event(
                 {
-                    "source": "codex",
+                    "source": source,
                     "kind": "ticket.failed",
                     "principal": current["actor"],
-                    "dedupeKey": f"codex:{task_id}:failed",
+                    "dedupeKey": f"{source}:{task_id}:failed",
                     "timestamp": time.time(),
                     "payload": {
                         "env": current["env"],
+                        "backend": env.backend if env else "codex",
                         "workspace": current["workspace"],
                         "taskId": task_id,
                         "threadId": current["thread_id"],
@@ -393,48 +326,7 @@ class Orchestrator:
             )
 
     async def _notification(self, env: Environment, method: str, params: Any) -> None:
-        if not isinstance(params, dict):
-            return
-        if method == "serverRequest/resolved":
-            native_key = ":".join(
-                (
-                    env.name,
-                    str(env.generation),
-                    str(params.get("threadId", "")),
-                    str(params.get("requestId")),
-                )
-            )
-            rows = self.store.db.execute(
-                "SELECT id FROM interactions WHERE request_id=? AND state='pending'", (native_key,)
-            ).fetchall()
-            for row in rows:
-                self.store.db.execute(
-                    "UPDATE interactions SET state='expired' WHERE id=?", (row["id"],)
-                )
-                fut = self._interaction_waiters.pop(row["id"], None)
-                if fut and not fut.done():
-                    fut.set_exception(ValueError("native interaction expired"))
-            return
-        tid = params.get("threadId") or params.get("thread", {}).get("id")
-        task_id = self._listeners.get((env.name, tid))
-        if not task_id:
-            return
-        task = self.store.task(task_id)
-        if not task:
-            return
-        turn_id = params.get("turnId") or params.get("turn", {}).get("id")
-        if not task["turn_id"]:
-            self._early_events.setdefault(task_id, []).append((method, params))
-            return
-        if turn_id and task["turn_id"] != turn_id:
-            return
-        self.store.event(task_id, {"method": method, "params": params})
-        if method == "item/completed":
-            item = params.get("item", {})
-            if isinstance(item, dict) and item.get("type") == "agentMessage" and item.get("text"):
-                self._final_text[task_id] = str(item["text"])
-        if method.endswith("turn/completed"):
-            self._finish(task_id, params.get("turn", params))
+        await env.adapter.handle_notification(self, env, method, params)
 
     def _finish(self, task_id: str, turn: dict[str, Any]) -> None:
         status = turn.get("status")
@@ -462,7 +354,7 @@ class Orchestrator:
         if text_truncated:
             final_text = bounded_text(final_text, MAX_RESULT_TEXT)
         result: dict[str, Any] = {
-            "turn": {key: turn[key] for key in ("id", "status") if key in turn},
+            "turn": {key: turn[key] for key in ("id", "status", "stopReason") if key in turn},
             "finalText": final_text,
             "nativeEvidence": self._native_evidence(task_id),
         }
@@ -481,15 +373,18 @@ class Orchestrator:
         if waiter and not waiter.done():
             waiter.set_result(result)
         if current:
+            env = self.environments.get(current["env"])
+            source = env.adapter.webhook_source if env else "codex"
             self._emit_event(
                 {
-                    "source": "codex",
+                    "source": source,
                     "kind": f"ticket.{status}",
                     "principal": current["actor"],
-                    "dedupeKey": f"codex:{task_id}:{status}",
+                    "dedupeKey": f"{source}:{task_id}:{status}",
                     "timestamp": time.time(),
                     "payload": {
                         "env": current["env"],
+                        "backend": env.backend if env else "codex",
                         "workspace": current["workspace"],
                         "taskId": task_id,
                         "threadId": current["thread_id"],
@@ -506,6 +401,13 @@ class Orchestrator:
         return bounded_value(value, max_bytes)
 
     def _native_evidence(self, task_id: str) -> dict[str, Any]:
+        task = self.store.task(task_id)
+        env = self.environments.get(task["env"]) if task else None
+        if env is not None:
+            return env.adapter.extract_native_evidence(self, task_id)
+        return self._codex_native_evidence(task_id)
+
+    def _codex_native_evidence(self, task_id: str) -> dict[str, Any]:
         """Summarize observed App Server evidence without mixing it into model text."""
         rows = self.store.db.execute(
             "SELECT seq,payload FROM events "
@@ -585,31 +487,18 @@ class Orchestrator:
     async def _server_request(
         self, env: Environment, method: str, params: Any, request_id: Any = None
     ) -> Any:
-        if not isinstance(params, dict):
-            raise PermissionError("invalid native request")
-        tid = params.get("threadId")
-        task_id = self._listeners.get((env.name, tid))
-        if not task_id:
-            raise PermissionError("request is not associated with an owned active task")
-        supported = {
-            "item/commandExecution/requestApproval",
-            "item/fileChange/requestApproval",
-            "item/permissions/requestApproval",
-            "item/tool/requestUserInput",
-            "mcpServer/elicitation/request",
-        }
-        if method not in supported:
-            raise PermissionError("unsupported native request")
-        if method == "item/tool/requestUserInput" and any(
-            question.get("isSecret") is True
-            for question in params.get("questions", [])
-            if isinstance(question, dict)
-        ):
-            self.store.event(
-                task_id,
-                {"warning": "Secret questions require local Codex UI; remote MCP was not used."},
-            )
-            return {"answers": {}}
+        return await env.adapter.handle_server_request(self, env, method, params, request_id)
+
+    async def _register_and_wait_interaction(
+        self,
+        *,
+        env: Environment,
+        task_id: str,
+        tid: str,
+        method: str,
+        params: dict[str, Any],
+        request_id: Any = None,
+    ) -> Any:
         serialized = json.dumps(params, sort_keys=True)
         existing = next(
             (
@@ -663,15 +552,17 @@ class Orchestrator:
         if newly_created:
             task = self.store.task(task_id)
             if task:
+                source = env.adapter.webhook_source
                 self._emit_event(
                     {
-                        "source": "codex",
+                        "source": source,
                         "kind": "ticket.interaction_required",
                         "principal": task["actor"],
-                        "dedupeKey": f"codex:{task_id}:interaction:{interaction_id}",
+                        "dedupeKey": f"{source}:{task_id}:interaction:{interaction_id}",
                         "timestamp": time.time(),
                         "payload": {
                             "env": env.name,
+                            "backend": env.backend,
                             "workspace": task["workspace"],
                             "taskId": task_id,
                             "threadId": tid,
@@ -769,27 +660,9 @@ class Orchestrator:
                     task_id, status="interrupted", error="cancelled before native submission"
                 )
                 return self.task_view(env_name, task_id, actor)
-            if not task["thread_id"] or not task["turn_id"]:
-                raise ValueError("task has no confirmed active turn")
-            await env.client.request(
-                "turn/interrupt",
-                {"threadId": task["thread_id"], "turnId": task["turn_id"]},
-                timeout=10,
-            )
-            current = self.store.task(task_id)
-            if current and current["status"] not in {"completed", "failed", "interrupted"}:
-                self.store.update(task_id, status="cancelling")
+            await env.adapter.cancel(self, env, task)
         elif action == "steer":
-            if not isinstance(payload, dict) or payload.get("expectedTurnId") != task["turn_id"]:
-                raise ValueError("steer requires the current expectedTurnId")
-            await env.client.request(
-                "turn/steer",
-                {
-                    "threadId": task["thread_id"],
-                    "expectedTurnId": task["turn_id"],
-                    "input": payload["input"],
-                },
-            )
+            await env.adapter.steer(self, env, task, payload)
         elif action in {"answer", "approve", "deny"}:
             interaction_id = payload.get("interactionId") if isinstance(payload, dict) else None
             row = self.store.db.execute(
@@ -797,62 +670,7 @@ class Orchestrator:
             ).fetchone()
             if not row or row["state"] != "pending" or row["generation"] != env.generation:
                 raise ValueError("interaction is expired, already handled, or unknown")
-            native = json.loads(row["params"])
-            if row["method"] in {
-                "item/commandExecution/requestApproval",
-                "item/fileChange/requestApproval",
-            }:
-                decision = payload.get("decision") if isinstance(payload, dict) else None
-                if decision is None:
-                    decision = "accept" if action == "approve" else "decline"
-                allowed = (
-                    {"accept", "acceptForSession", "decline", "cancel"}
-                    if row["method"] == "item/commandExecution/requestApproval"
-                    else {"accept", "decline", "cancel"}
-                )
-                offered = native.get("availableDecisions")
-                if isinstance(offered, list) and decision not in offered:
-                    raise ValueError("decision was not offered by native App Server")
-                if decision not in allowed:
-                    raise ValueError("unsupported decision")
-                result: dict[str, Any] = {"decision": decision}
-            elif row["method"] == "item/permissions/requestApproval":
-                if action != "deny":
-                    raise ValueError("permission grants are not enabled in this server")
-                result = {
-                    "permissions": {"fileSystem": {"entries": []}, "network": {"enabled": False}},
-                    "scope": "turn",
-                }
-            elif row["method"] == "item/tool/requestUserInput":
-                answers = payload.get("answers") if isinstance(payload, dict) else None
-                expected = {
-                    q["id"]
-                    for q in native.get("questions", [])
-                    if isinstance(q, dict) and "id" in q
-                }
-                if action != "answer" or not isinstance(answers, dict) or set(answers) != expected:
-                    raise ValueError("answers must cover exactly the requested question IDs")
-                result = {
-                    "answers": {
-                        k: {"answers": v if isinstance(v, list) else [str(v)]}
-                        for k, v in answers.items()
-                    }
-                }
-            elif row["method"] == "mcpServer/elicitation/request":
-                choice = payload.get("action") if isinstance(payload, dict) else None
-                if action == "deny":
-                    choice = "decline"
-                elif action == "approve" and choice is None:
-                    choice = "accept"
-                if choice not in {"accept", "decline", "cancel"}:
-                    raise ValueError("unsupported elicitation choice")
-                result = {"action": choice}
-                if choice == "accept":
-                    result["content"] = self._validate_mcp_content(
-                        native, payload.get("content", {})
-                    )
-            else:
-                raise ValueError("unsupported interaction")
+            result = env.adapter.build_interaction_response(self, env, row, action, payload)
             self.store.db.execute(
                 "UPDATE interactions SET state='resolved',response=? WHERE id=?",
                 (json.dumps(result), interaction_id),
@@ -931,6 +749,7 @@ class Orchestrator:
         ).fetchall()
         view["interactions"] = []
         end = interaction_offset + interaction_limit
+        env = self.environments[env_name]
         for row in pending[interaction_offset:end]:
             native = json.loads(row["params"])
             item: dict[str, Any] = {
@@ -938,17 +757,7 @@ class Orchestrator:
                 "method": row["method"],
                 "params": self._bounded_value(native, 2048),
             }
-            if isinstance(native.get("availableDecisions"), list):
-                supported = {"accept", "decline", "cancel"}
-                if row["method"] == "item/commandExecution/requestApproval":
-                    supported.add("acceptForSession")
-                item["availableDecisions"] = list(
-                    dict.fromkeys(
-                        value
-                        for value in native["availableDecisions"]
-                        if isinstance(value, str) and value in supported
-                    )
-                )
+            env.adapter.enrich_interaction_view(row, native, item)
             view["interactions"].append(item)
         more = len(pending) > end
         view["interactionsPage"] = {
@@ -1108,128 +917,9 @@ class Orchestrator:
         for task, env in active:
             key = (env.name, task["workspace"])
             try:
-                resumed = await env.client.request(
-                    "thread/resume",
-                    {
-                        "threadId": task["thread_id"],
-                        "cwd": env.workspaces[task["workspace"]],
-                        "approvalPolicy": env.approval,
-                        "approvalsReviewer": env.approvals_reviewer,
-                        "sandbox": env.sandbox,
-                    },
-                )
-                if resumed.get("thread", {}).get("id") != task[
-                    "thread_id"
-                ] or not self._effective_policy_matches(resumed, env, task["workspace"]):
-                    raise ValueError("recovered thread identity/effective policy mismatch")
-                turns, cursor = [], None
-                for _ in range(20):
-                    page = await env.client.request(
-                        "thread/turns/list",
-                        {"threadId": task["thread_id"], "limit": 100, "cursor": cursor},
-                    )
-                    turns.extend(page.get("data", []))
-                    cursor = page.get("nextCursor")
-                    if not cursor:
-                        break
-                matching = next((turn for turn in turns if turn.get("id") == task["turn_id"]), None)
-                if not matching and task["status"] == "submission_unknown":
-                    for candidate in turns:
-                        items, item_cursor = [], None
-                        for _ in range(20):
-                            page = await env.client.request(
-                                "thread/items/list",
-                                {
-                                    "threadId": task["thread_id"],
-                                    "turnId": candidate.get("id"),
-                                    "limit": 100,
-                                    "cursor": item_cursor,
-                                },
-                            )
-                            items.extend(page.get("data", []))
-                            item_cursor = page.get("nextCursor")
-                            if not item_cursor:
-                                break
-                        if any(
-                            item.get("type") == "userMessage" and item.get("clientId") == task["id"]
-                            for item in items
-                        ):
-                            matching = candidate
-                            self.store.update(task["id"], turn_id=candidate.get("id"))
-                            break
-                if matching and matching.get("status") in {"completed", "failed", "interrupted"}:
-                    items, cursor = [], None
-                    for _ in range(20):
-                        page = await env.client.request(
-                            "thread/items/list",
-                            {
-                                "threadId": task["thread_id"],
-                                "turnId": matching.get("id"),
-                                "limit": 100,
-                                "cursor": cursor,
-                            },
-                        )
-                        items.extend(page.get("data", []))
-                        cursor = page.get("nextCursor")
-                        if not cursor:
-                            break
-                    items = items or matching.get("items", [])
-                    canonical = [
-                        item.get("text", "")
-                        for item in items
-                        if item.get("type") == "agentMessage"
-                        and item.get("phase") == "final_answer"
-                    ]
-                    if canonical:
-                        matching["finalText"] = canonical[-1]
-                    for item in items:
-                        self.store.event(
-                            task["id"],
-                            {
-                                "method": "item/historySnapshot",
-                                "params": {
-                                    "threadId": task["thread_id"],
-                                    "turnId": matching.get("id"),
-                                    "item": item,
-                                },
-                            },
-                        )
-                    self._finish(task["id"], matching)
-                    self._reservation_events.setdefault(key, asyncio.Event()).set()
-                    self._uncertain.pop(key, None)
-                elif matching:
-                    self._listeners[(env.name, task["thread_id"])] = task["id"]
-                    self.store.update(task["id"], turn_id=matching.get("id"), status="running")
-                    if task["id"] not in self._completion:
-                        await self._hold_recovered(task, env)
-                elif task["turn_start_phase"] == "not_started":
-                    self.store.update(
-                        task["id"],
-                        status="queued",
-                        mode="resume",
-                        parent_thread_id=task["thread_id"],
-                        thread_start_phase="confirmed",
-                    )
-                    self._uncertain.pop(key, None)
-                    self._reservation_events.setdefault(key, asyncio.Event()).set()
-                    queued.append(
-                        (
-                            {
-                                **task,
-                                "status": "queued",
-                                "mode": "resume",
-                                "parent_thread_id": task["thread_id"],
-                            },
-                            env,
-                        )
-                    )
-                else:
-                    self._uncertain[key] = task["id"]
-                    self.store.update(
-                        task["id"],
-                        status="submission_unknown",
-                        error="native history did not prove whether the turn was submitted",
-                    )
+                should_requeue, requeue_task = await env.adapter.recover_active(self, task, env)
+                if should_requeue and requeue_task:
+                    queued.append((requeue_task, env))
             except Exception as exc:
                 self._uncertain[key] = task["id"]
                 self.store.update(task["id"], status="reconnecting", error=str(exc))
@@ -1248,6 +938,8 @@ class Orchestrator:
                     task["mode"],
                     task["parent_thread_id"],
                     lock,
+                    model=task.get("model"),
+                    execution_mode=task.get("execution_mode"),
                 )
             )
             self._tasks.add(job)

@@ -1,5 +1,6 @@
 {
   "database": "./data/codex-orchestrator.sqlite3",
+  "tool_prefix": "worker",
   "default_actor": {
     "platform": "mcp",
     "umo": "default",
@@ -12,18 +13,33 @@
   "environments": [
     {
       "name": "codex-host",
+      "backend": "codex",
       "host_label": "codex-host",
       "transport": "websocket",
       "url": "ws://192.0.2.10:14550",
       "private_ws_opt_in": true,
       "token_file": "/run/codex-mcp-secrets/codex-server.token",
       "workspaces": {
-        "sandbox": "/home/codex/projects/sandbox",
-        "service-repository": "/home/codex/projects/service-repository"
+        "sandbox": "/home/worker/projects/sandbox",
+        "service-repository": "/home/worker/projects/service-repository"
       },
       "sandbox": "workspace-write",
       "approval": "on-request",
       "approvals_reviewer": "auto_review"
+    },
+    {
+      "name": "agy-host",
+      "backend": "agy",
+      "host_label": "agy-host",
+      "transport": "websocket",
+      "url": "ws://192.0.2.10:14551",
+      "private_ws_opt_in": true,
+      "token_file": "/run/codex-mcp-secrets/agy-server.token",
+      "default_mode": "auto",
+      "workspaces": {
+        "sandbox": "/home/worker/projects/sandbox",
+        "service-repository": "/home/worker/projects/service-repository"
+      }
     }
   ],
   "webhook": {

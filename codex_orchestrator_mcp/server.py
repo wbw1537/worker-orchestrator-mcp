@@ -18,6 +18,7 @@ from starlette.responses import JSONResponse
 from starlette.types import Receive, Scope, Send
 
 from . import __version__
+from .backends import VALID_ACP_MODES, get_backend_adapter
 from .config import EnvironmentConfig, ServerConfig
 from .service import MAX_WAIT_SECONDS, Actor, Environment, Orchestrator
 from .store import Store
@@ -27,23 +28,28 @@ from .webhook import WebhookDispatcher
 logger = logging.getLogger(__name__)
 
 SERVER_INSTRUCTIONS = (
-    "Orchestrate Codex App Server workers cleanly with clear Mandates (objective, allowed paths, "
-    "and verification commands).\n"
+    "Orchestrate remote coding/reasoning workers (Codex App Server and Antigravity ACP/AGY) "
+    "cleanly with clear Mandates (objective, allowed paths, and verification commands).\n"
+    "Backend selection policy:\n"
+    "- Inspect available environments first with *_environments; each entry declares its backend "
+    "('codex' or 'agy'/'acp'), workspaces, and execution policy.\n"
+    "- Prefer 'codex' environments for precise repository edits, test execution, and tasks that "
+    "benefit from auto_review + mid-turn steer.\n"
+    "- Prefer 'agy'/'acp' environments for deep planning, multi-file analysis, Gemini/Claude "
+    "model routing (via model/execution_mode overrides), or Antigravity-native workflows.\n"
     "Approval review policy:\n"
-    "- When an environment runs with approvals_reviewer='auto_review', Codex's built-in reviewer "
-    "already evaluates routine in-sandbox operations automatically.\n"
-    "- Any pending interaction surfaced by codex_task was NOT auto-approved and is escalated for "
-    "the calling Coordinator agent to review.\n"
-    "- Independently inspect each pending interaction's exact command, file scope, or question "
-    "against the approved Mandate and safety boundaries: approve via codex_respond only when "
+    "- When a Codex environment runs with approvals_reviewer='auto_review', routine in-sandbox "
+    "operations are evaluated automatically; any pending interaction surfaced by *_task was "
+    "escalated for the calling Coordinator agent to review.\n"
+    "- Independently inspect each pending interaction's exact command, file scope, or permission "
+    "request against the approved Mandate and safety boundaries: approve via *_respond only when "
     "bounded, safe, and strictly within scope; deny if unsafe or out of scope; escalate to the "
     "human operator before responding if it expands privileges/sandbox or crosses high-impact "
     "boundaries.\n"
     "Waiting policy:\n"
     "- Avoid tight or frequent polling loops. Use event-driven wait_seconds (up to 300s) on "
-    "codex_task, a webhook callback (HTTP mode), or the read-only CLI waiter "
-    "(`codex-orchestrator-mcp --config <cfg> --wait-task <task_id>`) as a silent background task "
-    "that exits immediately on completion or pending interaction."
+    "*_submit / *_task, webhook callbacks (HTTP mode), or the read-only CLI waiter "
+    "(`codex-orchestrator-mcp --config <cfg> --wait-task <task_id>`)."
 )
 
 
@@ -59,7 +65,8 @@ async def _connect_environment(env_cfg: EnvironmentConfig) -> JsonRpcClient:
             private_opt_in=env_cfg.private_ws_opt_in,
         )
     try:
-        await client.initialize(experimental_api=(env_cfg.approvals_reviewer == "auto_review"))
+        adapter = get_backend_adapter(env_cfg.backend)
+        await adapter.initialize_client(client, env_cfg)
     except BaseException:
         await client.close()
         raise
@@ -100,11 +107,14 @@ class OrchestratorRuntime:
                     name=env_cfg.name,
                     client=client,
                     workspaces=dict(env_cfg.workspaces),
+                    backend=env_cfg.backend,
                     admins=set(env_cfg.admins),
                     allowlist=set(env_cfg.allowlist),
                     sandbox=env_cfg.sandbox,
                     approval=env_cfg.approval,
                     approvals_reviewer=env_cfg.approvals_reviewer,
+                    default_mode=env_cfg.default_mode,
+                    default_model=env_cfg.default_model,
                     host_label=env_cfg.host_label,
                     transport_kind=env_cfg.transport,
                 )
@@ -164,23 +174,26 @@ class OrchestratorRuntime:
             self.store.close()
 
 
-def _tool_definitions(*, allow_interaction_responses: bool) -> list[types.Tool]:
+def _tool_definitions(
+    *, allow_interaction_responses: bool, tool_prefix: str = "codex"
+) -> list[types.Tool]:
+    p = tool_prefix
     env_prop = {
         "type": "string",
         "minLength": 1,
-        "description": "Configured Codex App Server environment name.",
+        "description": "Configured worker environment name.",
     }
     task_prop = {
         "type": "string",
         "minLength": 1,
-        "description": "Owned task UUID returned by codex_submit.",
+        "description": f"Owned task UUID returned by {p}_submit.",
     }
     tools = [
         types.Tool(
-            name="codex_environments",
+            name=f"{p}_environments",
             description=(
-                "List authorized Codex App Server environments, connection status, "
-                "workspace aliases, and effective sandbox/approval/reviewer policy."
+                "List authorized worker environments (Codex App Server and Antigravity ACP/AGY), "
+                "connection status, backend type, workspace aliases, and execution policy."
             ),
             inputSchema={
                 "type": "object",
@@ -189,11 +202,12 @@ def _tool_definitions(*, allow_interaction_responses: bool) -> list[types.Tool]:
             },
         ),
         types.Tool(
-            name="codex_submit",
+            name=f"{p}_submit",
             description=(
-                "Dispatch a task to a configured Codex App Server environment and workspace alias. "
+                "Dispatch a task to a configured worker environment and workspace alias. "
                 "Include a clear objective, allowed scope, and verification criteria (Mandate). "
-                "Use mode='resume' with an owned thread_id to continue an existing thread. "
+                "Use mode='resume' with an owned thread_id to continue an existing session/thread. "
+                "For ACP/AGY environments, optionally pass model and execution_mode. "
                 "Optionally set wait_seconds (0-300) to wait for completion or a pending "
                 "interaction, or 0 to return immediately with the task ID."
             ),
@@ -204,7 +218,7 @@ def _tool_definitions(*, allow_interaction_responses: bool) -> list[types.Tool]:
                     "workspace": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Configured workspace alias on the Codex host.",
+                        "description": "Configured workspace alias on the worker host.",
                     },
                     "text": {
                         "type": "string",
@@ -219,7 +233,23 @@ def _tool_definitions(*, allow_interaction_responses: bool) -> list[types.Tool]:
                     },
                     "thread_id": {
                         "type": "string",
-                        "description": "Owned native thread ID (required when mode='resume').",
+                        "description": (
+                            "Owned native thread/session ID (required when mode='resume')."
+                        ),
+                    },
+                    "model": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Optional backend model ID override (e.g. for ACP/AGY).",
+                    },
+                    "execution_mode": {
+                        "type": "string",
+                        "enum": sorted(VALID_ACP_MODES),
+                        "description": (
+                            "Optional ACP/AGY execution mode override "
+                            "('default', 'accept-edits', 'auto', 'plan')."
+                        ),
                     },
                     "request_key": {
                         "type": "string",
@@ -242,13 +272,12 @@ def _tool_definitions(*, allow_interaction_responses: bool) -> list[types.Tool]:
             },
         ),
         types.Tool(
-            name="codex_task",
+            name=f"{p}_task",
             description=(
-                "Read an owned Codex task's status, final output, native evidence "
-                "(plan, diff, tokenUsage, commandExecutions), paginated events, and pending "
-                "interactions. Optionally wait up to 300 seconds (event-driven, returns early "
-                "on completion or pending interaction). Any surfaced pending interaction was "
-                "escalated past auto_review and must be reviewed by the calling Coordinator."
+                "Read an owned worker task's status, final output, native evidence "
+                "(plan, diff, tokenUsage, commandExecutions, toolCalls), paginated events, and "
+                "pending interactions. Optionally wait up to 300 seconds (event-driven, returns "
+                "early on completion or pending interaction)."
             ),
             inputSchema={
                 "type": "object",
@@ -270,8 +299,10 @@ def _tool_definitions(*, allow_interaction_responses: bool) -> list[types.Tool]:
             },
         ),
         types.Tool(
-            name="codex_sessions",
-            description="List this actor's owned Codex threads and recent tasks in an environment.",
+            name=f"{p}_sessions",
+            description=(
+                "List this actor's owned sessions/threads and recent tasks in an environment."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {"env": env_prop},
@@ -280,8 +311,8 @@ def _tool_definitions(*, allow_interaction_responses: bool) -> list[types.Tool]:
             },
         ),
         types.Tool(
-            name="codex_cancel",
-            description="Request cancellation of a queued or active owned Codex task.",
+            name=f"{p}_cancel",
+            description="Request cancellation of a queued or active owned worker task.",
             inputSchema={
                 "type": "object",
                 "properties": {"env": env_prop, "task_id": task_prop},
@@ -290,8 +321,11 @@ def _tool_definitions(*, allow_interaction_responses: bool) -> list[types.Tool]:
             },
         ),
         types.Tool(
-            name="codex_steer",
-            description="Send steering input to the currently active turn of an owned Codex task.",
+            name=f"{p}_steer",
+            description=(
+                "Send steering input to the currently active turn of an owned task "
+                "(supported on Codex backends)."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -312,12 +346,11 @@ def _tool_definitions(*, allow_interaction_responses: bool) -> list[types.Tool]:
     if allow_interaction_responses:
         tools.append(
             types.Tool(
-                name="codex_respond",
+                name=f"{p}_respond",
                 description=(
-                    "Respond to a pending Codex approval, user question, or MCP form interaction "
-                    "for an owned task. Routine in-sandbox approvals are handled by auto_review; "
-                    "review escalated interactions against the Mandate and safety boundaries "
-                    "before approving, denying, or escalating to the human operator."
+                    "Respond to a pending worker approval, user question, or MCP form interaction "
+                    "for an owned task. Review escalated interactions against the Mandate and "
+                    "safety boundaries before approving, denying, or escalating to the human."
                 ),
                 inputSchema={
                     "type": "object",
@@ -327,7 +360,7 @@ def _tool_definitions(*, allow_interaction_responses: bool) -> list[types.Tool]:
                         "interaction_id": {
                             "type": "string",
                             "minLength": 1,
-                            "description": "Pending interaction UUID from codex_task.",
+                            "description": f"Pending interaction UUID from {p}_task.",
                         },
                         "action": {
                             "type": "string",
@@ -336,7 +369,9 @@ def _tool_definitions(*, allow_interaction_responses: bool) -> list[types.Tool]:
                         "decision": {
                             "type": "string",
                             "enum": ["accept", "acceptForSession", "decline", "cancel"],
-                            "description": "Explicit approval decision for command/file approvals.",
+                            "description": (
+                                "Explicit approval decision for command/file/permission approvals."
+                            ),
                         },
                         "answers": {
                             "type": "object",
@@ -360,13 +395,21 @@ def build_mcp_server(
     actor: Actor,
     *,
     allow_interaction_responses: bool = False,
+    tool_prefix: str = "codex",
 ) -> Server:
+    server_name = (
+        "worker-orchestrator-mcp" if tool_prefix == "worker" else "codex-orchestrator-mcp"
+    )
     server = Server(
-        "codex-orchestrator-mcp",
+        server_name,
         version=__version__,
         instructions=SERVER_INSTRUCTIONS,
     )
-    tools = _tool_definitions(allow_interaction_responses=allow_interaction_responses)
+    tools = _tool_definitions(
+        allow_interaction_responses=allow_interaction_responses,
+        tool_prefix=tool_prefix,
+    )
+    p = tool_prefix
 
     @server.list_tools()
     async def list_tools() -> list[types.Tool]:
@@ -375,13 +418,15 @@ def build_mcp_server(
     @server.call_tool(validate_input=True)
     async def call_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         orch = get_orchestrator()
-        if name == "codex_environments":
+        if name == f"{p}_environments":
             return {"environments": orch.list_environments(actor)}
 
-        if name == "codex_submit":
+        if name == f"{p}_submit":
             mode = str(arguments.get("mode", "new"))
             thread_id = arguments.get("thread_id") or None
             request_key = arguments.get("request_key") or None
+            model = arguments.get("model") or None
+            execution_mode = arguments.get("execution_mode") or None
             wait_seconds = float(arguments.get("wait_seconds", 0))
             task = await orch.submit(
                 arguments["env"],
@@ -391,6 +436,8 @@ def build_mcp_server(
                 mode=mode,
                 thread_id=thread_id,
                 request_key=request_key,
+                model=model,
+                execution_mode=execution_mode,
             )
             if wait_seconds > 0:
                 return await orch.wait_task(
@@ -401,7 +448,7 @@ def build_mcp_server(
                 )
             return orch.task_view(arguments["env"], task["id"], actor)
 
-        if name == "codex_task":
+        if name == f"{p}_task":
             return await orch.wait_task(
                 arguments["env"],
                 arguments["task_id"],
@@ -412,14 +459,14 @@ def build_mcp_server(
                 interaction_offset=int(arguments.get("interaction_offset", 0)),
             )
 
-        if name == "codex_sessions":
+        if name == f"{p}_sessions":
             return {"sessions": orch.sessions(arguments["env"], actor)}
 
-        if name == "codex_cancel":
+        if name == f"{p}_cancel":
             await orch.act(arguments["env"], arguments["task_id"], actor, "cancel")
             return orch.task_view(arguments["env"], arguments["task_id"], actor)
 
-        if name == "codex_steer":
+        if name == f"{p}_steer":
             task = orch.task_view(arguments["env"], arguments["task_id"], actor)
             if not task.get("turn_id"):
                 raise ValueError("task has no active turn to steer")
@@ -435,7 +482,7 @@ def build_mcp_server(
             )
             return orch.task_view(arguments["env"], arguments["task_id"], actor)
 
-        if name == "codex_respond":
+        if name == f"{p}_respond":
             if not allow_interaction_responses:
                 raise PermissionError("interaction responses are disabled by server configuration")
             payload: dict[str, Any] = {"interactionId": arguments["interaction_id"]}
@@ -513,6 +560,7 @@ def create_http_app(
         _get_orch,
         runtime.config.default_actor,
         allow_interaction_responses=runtime.config.allow_interaction_responses,
+        tool_prefix=runtime.config.tool_prefix,
     )
     session_manager = StreamableHTTPSessionManager(
         app=mcp_server,
@@ -565,7 +613,10 @@ def create_http_app(
                 )
             else:
                 envs = {
-                    name: {"connected": not env.client.is_closed}
+                    name: {
+                        "connected": not env.client.is_closed,
+                        "backend": env.backend,
+                    }
                     for name, env in runtime.orchestrator.environments.items()
                 }
                 resp = JSONResponse(
@@ -598,6 +649,7 @@ async def run_stdio_server(runtime: OrchestratorRuntime) -> None:
             lambda: orch,
             runtime.config.default_actor,
             allow_interaction_responses=runtime.config.allow_interaction_responses,
+            tool_prefix=runtime.config.tool_prefix,
         )
         async with stdio_server() as (read_stream, write_stream):
             await mcp_server.run(
