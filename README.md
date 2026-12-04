@@ -1,5 +1,7 @@
 # Worker Orchestrator MCP (`codex-orchestrator-mcp`)
 
+Personal Agent calls this service over MCP. The optional event callback returns task status to the Agent trigger ingress. See the [Personal Agent system architecture](https://github.com/wbw1537/personal-agent/blob/codex/homeview-agent/ARCHITECTURE.md) for dependency and contract ownership.
+
 Standalone [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for orchestrating pluggable coding and reasoning workers — native OpenAI **Codex App Server** (`codex app-server`) and **Antigravity / ACP v1** (`agy acp`) — via a unified `BackendAdapter` interface over **stdio** (for local AI clients) and **Streamable HTTP** (for remote services).
 
 ## Features
