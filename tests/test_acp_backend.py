@@ -10,8 +10,8 @@ from typing import Any
 import pytest
 
 from codex_orchestrator_mcp.backends import get_backend_adapter
-from codex_orchestrator_mcp.config import EnvironmentConfig, load_config
-from codex_orchestrator_mcp.server import _tool_definitions, build_mcp_server
+from codex_orchestrator_mcp.config import EnvironmentConfig, ServerConfig, load_config
+from codex_orchestrator_mcp.server import OrchestratorRuntime, _tool_definitions, build_mcp_server
 from codex_orchestrator_mcp.service import Actor, Environment, Orchestrator
 from codex_orchestrator_mcp.store import Store
 from codex_orchestrator_mcp.transport import JsonRpcClient
@@ -119,9 +119,7 @@ class FakeAcpServer:
                         }
                     )
                 else:
-                    await self._send(
-                        {"id": req_id, "result": {"sessionId": params["sessionId"]}}
-                    )
+                    await self._send({"id": req_id, "result": {"sessionId": params["sessionId"]}})
             elif method == "session/load":
                 await self._send({"id": req_id, "result": {"sessionId": params["sessionId"]}})
             elif method == "session/set_mode":
@@ -515,3 +513,65 @@ def test_worker_tool_prefix_exposes_worker_tools() -> None:
         tool_prefix="worker",
     )
     assert server.name == "worker-orchestrator-mcp"
+
+
+async def test_pi_reconnect_tasks_and_resume_without_mode_rpcs() -> None:
+    fake = FakeAcpServer()
+    actor = Actor("mcp", "default", "owner", "conversation", role="admin")
+    pi = EnvironmentConfig(
+        name="pi-worker",
+        backend="pi",
+        transport="websocket",
+        workspaces={"sandbox": "/workspace"},
+        default_model="deepseek/deepseek-flash",
+        admins=(actor.key,),
+        required=False,
+    )
+    existing = EnvironmentConfig("existing", "websocket", {"sandbox": "/workspace"})
+    available = False
+    existing_client = FakeAcpServer()
+
+    async def connect(cfg: EnvironmentConfig) -> JsonRpcClient:
+        if cfg is existing:
+            return existing_client.make_client()
+        if not available:
+            raise OSError("Pi offline")
+        return fake.make_client()
+
+    runtime = OrchestratorRuntime(ServerConfig(":memory:", (existing, pi)), connector=connect)
+    try:
+        orch = await runtime.start()
+        assert not orch.environments["existing"].client.is_closed
+        assert orch.environments[pi.name].client.is_closed
+        with pytest.raises(ValueError, match="disconnected"):
+            await orch.submit(pi.name, "sandbox", "offline", actor)
+        available = True
+        async with asyncio.timeout(4):
+            while orch.environments[pi.name].client.is_closed:
+                await asyncio.sleep(0.05)
+        status = orch.list_environments(actor)[1]["execution"]
+        assert status["availableModes"] == []
+        assert status["defaultModel"] == "deepseek/deepseek-flash"
+        assert status["modelOverride"] is False
+        with pytest.raises(ValueError, match="mode overrides"):
+            await orch.submit(pi.name, "sandbox", "wrong mode", actor, execution_mode="plan")
+
+        events = []
+        orch._on_event = events.append
+        task = await orch.submit(pi.name, "sandbox", "first", actor)
+        result = await orch.wait_task(pi.name, task["id"], actor, wait_seconds=5)
+        assert result["status"] == "completed"
+        resumed = await orch.submit(
+            pi.name, "sandbox", "second", actor, mode="resume", thread_id=result["thread_id"]
+        )
+        final = await orch.wait_task(pi.name, resumed["id"], actor, wait_seconds=5)
+        assert final["status"] == "completed"
+        assert final["thread_id"] == result["thread_id"]
+        methods = [method for method, _ in fake.received_methods]
+        assert methods.count("session/close") == 2
+        assert not {"session/set_mode", "session/set_model"}.intersection(methods)
+        assert [e["source"] for e in events if e["kind"] == "ticket.completed"] == ["pi", "pi"]
+    finally:
+        await runtime.stop()
+        await fake.close()
+        await existing_client.close()

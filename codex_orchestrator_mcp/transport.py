@@ -51,7 +51,13 @@ class JsonRpcClient:
         self._dispatch: set[asyncio.Task[Any]] = set()
         self._session: Any = None
         self._process: asyncio.subprocess.Process | None = None
-        self._reader_task = asyncio.create_task(self._read_loop())
+        self._reader_task = asyncio.create_task(self._read_loop()) if reader is not None else None
+
+    @classmethod
+    def disconnected(cls) -> JsonRpcClient:
+        client = cls(None, None)
+        client._closed.set()
+        return client
 
     @property
     def is_closed(self) -> bool:
@@ -97,6 +103,8 @@ class JsonRpcClient:
             self._pending.pop(ident, None)
 
     async def notify(self, method: str, params: Any = None) -> None:
+        if self.is_closed:
+            raise RpcError("transport closed")
         await self._send({"jsonrpc": "2.0", "method": method, "params": params or {}})
 
     async def _read_loop(self) -> None:
@@ -190,6 +198,8 @@ class JsonRpcClient:
         return value
 
     async def close(self) -> None:
+        if self.writer is None or self._reader_task is None:
+            return
         self.writer.close()
         try:
             await self.writer.wait_closed()

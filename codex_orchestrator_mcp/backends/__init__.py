@@ -10,6 +10,7 @@ _ADAPTERS: dict[str, BackendAdapter] = {
     "codex": CodexBackendAdapter(),
     "acp": AcpBackendAdapter("acp"),
     "agy": AcpBackendAdapter("agy"),
+    "pi": AcpBackendAdapter("pi"),
 }
 
 

@@ -28,15 +28,17 @@ from .webhook import WebhookDispatcher
 logger = logging.getLogger(__name__)
 
 SERVER_INSTRUCTIONS = (
-    "Orchestrate remote coding/reasoning workers (Codex App Server and Antigravity ACP/AGY) "
+    "Orchestrate remote coding/reasoning workers (Codex App Server, Antigravity ACP/AGY, and Pi) "
     "cleanly with clear Mandates (objective, allowed paths, and verification commands).\n"
     "Backend selection policy:\n"
     "- Inspect available environments first with *_environments; each entry declares its backend "
-    "('codex' or 'agy'/'acp'), workspaces, and execution policy.\n"
+    "('codex', 'agy'/'acp', or 'pi'), workspaces, and execution policy.\n"
     "- Prefer 'codex' environments for precise repository edits, test execution, and tasks that "
     "benefit from auto_review + mid-turn steer.\n"
     "- Prefer 'agy'/'acp' environments for deep planning, multi-file analysis, Gemini/Claude "
     "model routing (via model/execution_mode overrides), or Antigravity-native workflows.\n"
+    "- Use 'pi' for DeepSeek coding tasks within a listed Pi workspace. Pi takes no model or "
+    "execution_mode overrides and supports cancellation and later resume.\n"
     "Approval review policy:\n"
     "- When a Codex environment runs with approvals_reviewer='auto_review', routine in-sandbox "
     "operations are evaluated automatically; any pending interaction surfaced by *_task was "
@@ -100,7 +102,15 @@ class OrchestratorRuntime:
         connected_clients: list[JsonRpcClient] = []
         try:
             for env_cfg in self.config.environments:
-                client = await self._connector(env_cfg)
+                try:
+                    client = await self._connect(env_cfg)
+                except Exception:
+                    if env_cfg.required:
+                        raise
+                    logger.warning(
+                        "Optional worker %s unavailable; scheduling reconnect", env_cfg.name
+                    )
+                    client = JsonRpcClient.disconnected()
                 connected_clients.append(client)
                 self._env_configs[env_cfg.name] = env_cfg
                 environments[env_cfg.name] = Environment(
@@ -135,6 +145,11 @@ class OrchestratorRuntime:
                 self.store.close()
             raise
 
+    async def _connect(self, cfg: EnvironmentConfig) -> JsonRpcClient:
+        if cfg.required:
+            return await self._connector(cfg)
+        return await asyncio.wait_for(self._connector(cfg), timeout=10)
+
     async def _watch_environment(self, name: str) -> None:
         backoff = 1.0
         while not self._stopping and self.orchestrator:
@@ -150,7 +165,7 @@ class OrchestratorRuntime:
             while not self._stopping:
                 await asyncio.sleep(backoff)
                 try:
-                    client = await self._connector(env_cfg)
+                    client = await self._connect(env_cfg)
                     await self.orchestrator.replace_client(name, client)
                     await self.orchestrator.recover(name)
                     logger.info("Reconnected Codex environment %s", name)
@@ -192,7 +207,7 @@ def _tool_definitions(
         types.Tool(
             name=f"{p}_environments",
             description=(
-                "List authorized worker environments (Codex App Server and Antigravity ACP/AGY), "
+                "List authorized worker environments (Codex, Antigravity ACP/AGY, and Pi), "
                 "connection status, backend type, workspace aliases, and execution policy."
             ),
             inputSchema={
@@ -397,9 +412,7 @@ def build_mcp_server(
     allow_interaction_responses: bool = False,
     tool_prefix: str = "codex",
 ) -> Server:
-    server_name = (
-        "worker-orchestrator-mcp" if tool_prefix == "worker" else "codex-orchestrator-mcp"
-    )
+    server_name = "worker-orchestrator-mcp" if tool_prefix == "worker" else "codex-orchestrator-mcp"
     server = Server(
         server_name,
         version=__version__,

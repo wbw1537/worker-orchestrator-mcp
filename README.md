@@ -2,13 +2,14 @@
 
 Personal Agent calls this service over MCP. The optional event callback returns task status to the Agent trigger ingress. See the [Personal Agent system architecture](https://github.com/wbw1537/personal-agent/blob/codex/homeview-agent/ARCHITECTURE.md) for dependency and contract ownership.
 
-Standalone [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for orchestrating pluggable coding and reasoning workers — native OpenAI **Codex App Server** (`codex app-server`) and **Antigravity / ACP v1** (`agy acp`) — via a unified `BackendAdapter` interface over **stdio** (for local AI clients) and **Streamable HTTP** (for remote services).
+Standalone [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for orchestrating pluggable coding and reasoning workers — native OpenAI **Codex App Server** (`codex app-server`), **Antigravity / ACP v1** (`agy acp`), and **Pi** via ACP — through a unified `BackendAdapter` interface over **stdio** (for local AI clients) and **Streamable HTTP** (for remote services).
 
 ## Features
 
 - **Pluggable Multi-Backend Architecture (`BackendAdapter`)**:
   - `backend: "codex"` (default): OpenAI Codex App Server JSON-RPC protocol with `cwd`/`sandbox`/`approvalPolicy`/`approvalsReviewer` verification, `auto_review` (`guardian_subagent`), mid-turn `steer`, and native turn history recovery.
   - `backend: "agy"` / `"acp"`: Agent Client Protocol (ACP v1) JSON-RPC 2.0 over stdio or an authenticated WebSocket bridge, supporting `session/new`, `session/resume`/`session/load`, `session/set_mode` (`default`, `accept-edits`, `auto`, `plan`), `session/set_model`, streaming `session/update` (`agent_message_chunk`, `plan`, `tool_call`/`tool_call_update` evidence), `session/cancel`, and `session/request_permission` approvals.
+  - `backend: "pi"`: Pi ACP sessions support submit, streamed output and tool evidence, cancel, and resume. Configure the default model on the Pi ACP service itself and use `default_model` to advertise it. Omit `model` and `execution_mode` when calling `{prefix}_submit` for Pi. Workspace access follows the permissions of the Pi ACP process.
   - Configurable `tool_prefix`: `"codex"` (default for backward compatibility) or `"worker"` (`worker_environments`, `worker_submit`, `worker_task`, `worker_sessions`, `worker_cancel`, `worker_steer`, `worker_respond`).
 - **Dual MCP Transports**:
   - `stdio`: Direct local integration for Antigravity / IDEs (all logs go strictly to `stderr`).
@@ -17,7 +18,7 @@ Standalone [Model Context Protocol (MCP)](https://modelcontextprotocol.io) serve
   - SQLite WAL store for tasks, native events, interactions, and outbox.
   - Per-workspace serialization locks, idempotent `request_key` deduplication, policy verification, and automatic reconnect + history reconciliation.
 - **Async Trigger Webhooks**:
-  - Optional fire-and-forget webhook delivery on `ticket.completed`, `ticket.failed`, `ticket.interrupted`, and `ticket.interaction_required` (`source: "codex"` or `"agy"`/`"acp"`) with Bearer auth and bounded retries. Webhook failure never blocks task execution.
+  - Optional fire-and-forget webhook delivery on `ticket.completed`, `ticket.failed`, `ticket.interrupted`, and `ticket.interaction_required` (`source: "codex"`, `"agy"`/`"acp"`, or `"pi"`) with Bearer auth and bounded retries. Webhook failure never blocks task execution.
 
 ## Exposed MCP Tools
 
@@ -96,6 +97,8 @@ codex-orchestrator-mcp \
   --port 4182 \
   --config /etc/codex-orchestrator-mcp/config.json
 ```
+
+Set `required: false` for an optional worker. It appears disconnected when unavailable at startup, and the orchestrator retries its connection in the background.
 
 Health check: `GET /healthz`. MCP endpoint: `POST /mcp` with `Authorization: Bearer <token>`.
 

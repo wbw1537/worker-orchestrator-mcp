@@ -171,6 +171,11 @@ class Orchestrator:
             raise ValueError("resume requires an owned thread")
         if thread_id and mode != "resume":
             raise ValueError("thread_id is valid only with explicit resume mode")
+        if env.backend == "pi":
+            if env.client.is_closed:
+                raise ValueError("Pi worker is disconnected; retry after it reconnects")
+            if model is not None or execution_mode is not None:
+                raise ValueError("Pi uses the configured model and does not accept mode overrides")
         if model is not None:
             if not isinstance(model, str) or not model.strip() or len(model) > 128:
                 raise ValueError("invalid model override")
@@ -878,7 +883,7 @@ class Orchestrator:
         for raw in rows:
             task = dict(raw)
             env = self.environments.get(task["env"])
-            if (env_name and task["env"] != env_name) or not env:
+            if (env_name and task["env"] != env_name) or not env or env.client.is_closed:
                 continue
             key = (env.name, task["workspace"])
             authorized = task["actor"] in env.admins or task["actor"] in env.allowlist

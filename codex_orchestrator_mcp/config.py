@@ -27,6 +27,7 @@ class EnvironmentConfig:
     cwd: str | None = None
     token_file: str | None = None
     private_ws_opt_in: bool = False
+    required: bool = True
     host_label: str | None = None
     admins: tuple[str, ...] = ()
     allowlist: tuple[str, ...] = ()
@@ -60,9 +61,7 @@ class ServerConfig:
                 token = read_secret_file(token_file_env)
         if token is not None:
             if len(token) < 24 or any(not 33 <= ord(c) <= 126 for c in token):
-                raise ValueError(
-                    "HTTP bearer token must be at least 24 printable ASCII characters"
-                )
+                raise ValueError("HTTP bearer token must be at least 24 printable ASCII characters")
         return token
 
 
@@ -146,7 +145,12 @@ def load_config(path: str | Path) -> ServerConfig:
         if reviewer not in VALID_REVIEWERS:
             raise ValueError(f"unsupported approvals_reviewer {reviewer!r} in environment {name}")
 
+        required = item.get("required", True)
+        if not isinstance(required, bool):
+            raise ValueError(f"invalid required flag in environment {name}")
         default_mode = item.get("default_mode")
+        if backend == "pi" and default_mode is not None:
+            raise ValueError(f"Pi environment {name} does not support execution modes")
         if default_mode is not None:
             if not isinstance(default_mode, str) or default_mode not in VALID_ACP_MODES:
                 raise ValueError(f"unsupported default_mode {default_mode!r} in environment {name}")
@@ -173,6 +177,7 @@ def load_config(path: str | Path) -> ServerConfig:
                 cwd=item.get("cwd"),
                 token_file=item.get("token_file"),
                 private_ws_opt_in=bool(item.get("private_ws_opt_in", False)),
+                required=required,
                 host_label=item.get("host_label"),
                 admins=tuple(admins),
                 allowlist=tuple(allowlist),

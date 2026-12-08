@@ -10,7 +10,7 @@ if TYPE_CHECKING:
     from ..service import Environment, Orchestrator
     from ..transport import JsonRpcClient
 
-VALID_BACKENDS = {"codex", "acp", "agy"}
+VALID_BACKENDS = {"codex", "acp", "agy", "pi"}
 VALID_ACP_MODES = {"default", "accept-edits", "auto", "plan"}
 
 

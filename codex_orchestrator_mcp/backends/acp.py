@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 from .. import __version__
@@ -26,9 +27,7 @@ class AcpBackendAdapter(BackendAdapter):
         self.name = name
         self.webhook_source = name
 
-    async def initialize_client(
-        self, client: JsonRpcClient, env_cfg: EnvironmentConfig
-    ) -> Any:
+    async def initialize_client(self, client: JsonRpcClient, env_cfg: EnvironmentConfig) -> Any:
         _ = env_cfg
         return await client.request(
             "initialize",
@@ -46,9 +45,13 @@ class AcpBackendAdapter(BackendAdapter):
             "protocol": "acp-v1",
             "transport": env.transport_kind,
             "connected": not env.client.is_closed,
-            "defaultMode": env.default_mode or "auto",
-            "availableModes": sorted(VALID_ACP_MODES),
         }
+        if self.name == "pi":
+            info.update(availableModes=[], modelOverride=False)
+        else:
+            info.update(
+                defaultMode=env.default_mode or "auto", availableModes=sorted(VALID_ACP_MODES)
+            )
         if env.default_model:
             info["defaultModel"] = env.default_model
         if env.host_label:
@@ -108,21 +111,22 @@ class AcpBackendAdapter(BackendAdapter):
                 orch._fail_without_turn(task_id, "ACP session/new response missing sessionId")
                 return
 
-        try:
-            await env.client.request(
-                "session/set_mode",
-                {"sessionId": sid, "modeId": chosen_mode},
-                timeout=15,
-            )
-            if chosen_model:
+        if self.name != "pi":
+            try:
                 await env.client.request(
-                    "session/set_model",
-                    {"sessionId": sid, "modelId": chosen_model},
+                    "session/set_mode",
+                    {"sessionId": sid, "modeId": chosen_mode},
                     timeout=15,
                 )
-        except Exception as exc:
-            orch._fail_without_turn(task_id, f"ACP session configuration failed: {exc}")
-            return
+                if chosen_model:
+                    await env.client.request(
+                        "session/set_model",
+                        {"sessionId": sid, "modelId": chosen_model},
+                        timeout=15,
+                    )
+            except Exception as exc:
+                orch._fail_without_turn(task_id, f"ACP session configuration failed: {exc}")
+                return
 
         turn_id = str(uuid.uuid4())
         orch._final_text[task_id] = ""
@@ -161,6 +165,11 @@ class AcpBackendAdapter(BackendAdapter):
             )
             orch._completion.pop(task_id, None)
             return
+        finally:
+            if self.name == "pi":
+                # Pi persists session history; release the in-memory runtime after each ticket.
+                with suppress(Exception):
+                    await env.client.request("session/close", {"sessionId": sid}, timeout=5)
 
         stop_reason = (
             prompt_result.get("stopReason") if isinstance(prompt_result, dict) else "end_turn"
@@ -249,9 +258,7 @@ class AcpBackendAdapter(BackendAdapter):
             request_id=request_id,
         )
 
-    async def cancel(
-        self, orch: Orchestrator, env: Environment, task: dict[str, Any]
-    ) -> None:
+    async def cancel(self, orch: Orchestrator, env: Environment, task: dict[str, Any]) -> None:
         if not task["thread_id"]:
             raise ValueError("task has no confirmed active ACP session")
         await env.client.notify("session/cancel", {"sessionId": task["thread_id"]})
