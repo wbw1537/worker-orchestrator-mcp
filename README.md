@@ -107,3 +107,15 @@ Health check: `GET /healthz`. MCP endpoint: `POST /mcp` with `Authorization: Bea
 - Secret token files must not be world-accessible or group-writable (`0600` or `0440`).
 - Never commit `config.local.json`, `*.token`, or `*.sqlite3`.
 - Keep one active process per SQLite database file.
+
+## Related Repositories
+
+| Repository | Active branch | Role |
+| --- | --- | --- |
+| [wbw1537/personal-agent](https://github.com/wbw1537/personal-agent) | [`codex/homeview-agent`](https://github.com/wbw1537/personal-agent/tree/codex/homeview-agent) | Core Pi SDK agent consuming `worker_*` MCP tools and webhook callbacks ([architecture](https://github.com/wbw1537/personal-agent/blob/codex/homeview-agent/ARCHITECTURE.md)) |
+| [wbw1537/worker-orchestrator-mcp](https://github.com/wbw1537/worker-orchestrator-mcp) | [`main`](https://github.com/wbw1537/worker-orchestrator-mcp) | This repository: multi-backend coding worker MCP (`codex`, `agy`, `pi`) |
+| [wbw1537/homeview](https://github.com/wbw1537/homeview) | [`codex/homeview-p1`](https://github.com/wbw1537/homeview/tree/codex/homeview-p1) | Vue kiosk and Surface Runtime client |
+| [wbw1537/voice-gateway](https://github.com/wbw1537/voice-gateway) | [`main`](https://github.com/wbw1537/voice-gateway) | Stateless STT/TTS speech gateway |
+| [wbw1537/knowledge-service](https://github.com/wbw1537/knowledge-service) | [`main`](https://github.com/wbw1537/knowledge-service) | Multi-domain SQLite+FTS5 knowledge graph MCP |
+| [wbw1537/astrbot_plugin_personal_agent_bridge](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge) | [`main`](https://github.com/wbw1537/astrbot_plugin_personal_agent_bridge) | AstrBot IM channel bridge |
+| [wbw1537/My_Server](https://github.com/wbw1537/My_Server) *(private)* | [`main`](https://github.com/wbw1537/My_Server) | Homelab deployment ([`codex-orchestrator-mcp`](https://github.com/wbw1537/My_Server/tree/main/services/codex-orchestrator-mcp), [`agy-acp-bridge`](https://github.com/wbw1537/My_Server/tree/main/services/agy-acp-bridge), [`pi-worker`](https://github.com/wbw1537/My_Server/tree/main/services/pi-worker)) and runbooks |
