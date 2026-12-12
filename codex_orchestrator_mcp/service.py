@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .backends import VALID_ACP_MODES, BackendAdapter, get_backend_adapter
-from .bounds import bounded_text, bounded_value
+from .bounds import bounded_text, bounded_value, json_size
 from .store import Store
 from .transport import JsonRpcClient
 
@@ -23,6 +23,9 @@ MAX_EVENT_PAGE = 50
 MAX_EVENT_BYTES = 4096
 MAX_EVENT_PAGE_BYTES = 65536
 MAX_RESULT_TEXT = 8000
+MAX_WEBHOOK_FINAL_TEXT = 1200
+MAX_WEBHOOK_ERROR_BYTES = 512
+MAX_WEBHOOK_PAYLOAD_BYTES = 4096
 MAX_EVIDENCE_ITEMS = 8
 MAX_WAIT_SECONDS = 300
 
@@ -97,14 +100,49 @@ class Orchestrator:
     def _emit_event(self, payload: dict[str, Any]) -> None:
         if not self._on_event:
             return
+        event = dict(payload)
+        if isinstance(event.get("payload"), dict):
+            event["payload"] = self._bound_webhook_payload(event["payload"])
         try:
-            maybe_coro = self._on_event(payload)
+            maybe_coro = self._on_event(event)
             if inspect.isawaitable(maybe_coro):
                 task = asyncio.create_task(self._run_callback(maybe_coro))
                 self._tasks.add(task)
                 task.add_done_callback(self._tasks.discard)
         except Exception as exc:
             logger.warning("Event callback failed: %s", exc)
+
+    @staticmethod
+    def _bound_webhook_payload(payload: dict[str, Any]) -> dict[str, Any]:
+        bounded = dict(payload)
+        if json_size(bounded) <= MAX_WEBHOOK_PAYLOAD_BYTES:
+            return bounded
+        if "params" in bounded and bounded["params"] is not None:
+            bounded["params"] = bounded_value(bounded["params"], 1024)
+            bounded["paramsTruncated"] = True
+        if "error" in bounded and bounded["error"] is not None:
+            bounded["error"] = bounded_value(bounded["error"], MAX_WEBHOOK_ERROR_BYTES)
+        if isinstance(bounded.get("finalText"), str) and json_size(bounded) > MAX_WEBHOOK_PAYLOAD_BYTES:
+            for limit in (600, 256, 0):
+                bounded["finalText"] = bounded_text(bounded["finalText"], limit) if limit > 0 else ""
+                bounded["finalTextTruncated"] = True
+                if json_size(bounded) <= MAX_WEBHOOK_PAYLOAD_BYTES:
+                    break
+        if json_size(bounded) > MAX_WEBHOOK_PAYLOAD_BYTES:
+            keep = (
+                "env",
+                "backend",
+                "workspace",
+                "taskId",
+                "threadId",
+                "turnId",
+                "status",
+                "interactionId",
+                "method",
+            )
+            bounded = {k: bounded[k] for k in keep if k in bounded}
+            bounded["payloadTruncated"] = True
+        return bounded
 
     @staticmethod
     async def _run_callback(coro: Any) -> None:
@@ -325,7 +363,9 @@ class Orchestrator:
                         "turnId": current["turn_id"],
                         "status": "failed",
                         "finalText": "",
-                        "error": error,
+                        "finalTextBytes": 0,
+                        "finalTextTruncated": False,
+                        "error": bounded_text(error, MAX_WEBHOOK_ERROR_BYTES),
                     },
                 }
             )
@@ -380,6 +420,17 @@ class Orchestrator:
         if current:
             env = self.environments.get(current["env"])
             source = env.adapter.webhook_source if env else "codex"
+            webhook_text = (
+                bounded_text(final_text, MAX_WEBHOOK_FINAL_TEXT)
+                if isinstance(final_text, str)
+                else ""
+            )
+            webhook_truncated = final_bytes > MAX_WEBHOOK_FINAL_TEXT or text_truncated
+            webhook_error = (
+                self._bounded_value(turn.get("error"), MAX_WEBHOOK_ERROR_BYTES)
+                if turn.get("error") is not None
+                else None
+            )
             self._emit_event(
                 {
                     "source": source,
@@ -395,8 +446,10 @@ class Orchestrator:
                         "threadId": current["thread_id"],
                         "turnId": current["turn_id"],
                         "status": status,
-                        "finalText": final_text,
-                        "error": turn.get("error"),
+                        "finalText": webhook_text,
+                        "finalTextBytes": final_bytes,
+                        "finalTextTruncated": webhook_truncated,
+                        "error": webhook_error,
                     },
                 }
             )

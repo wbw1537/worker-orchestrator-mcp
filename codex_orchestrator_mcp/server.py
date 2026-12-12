@@ -49,9 +49,14 @@ SERVER_INSTRUCTIONS = (
     "human operator before responding if it expands privileges/sandbox or crosses high-impact "
     "boundaries.\n"
     "Waiting policy:\n"
-    "- Avoid tight or frequent polling loops. Use event-driven wait_seconds (up to 300s) on "
-    "*_submit / *_task, webhook callbacks (HTTP mode), or the read-only CLI waiter "
-    "(`codex-orchestrator-mcp --config <cfg> --wait-task <task_id>`)."
+    "- Avoid tight or frequent polling loops. In HTTP mode with webhook callbacks enabled, "
+    "submit long-running tasks with wait_seconds=0 so the call returns taskId immediately and "
+    "completion arrives via webhook. Never set wait_seconds close to or above your MCP tool "
+    "timeout (keep blocking waits <= 45s when used). If a *_submit call times out on the "
+    "client side, inspect *_sessions before resubmitting to avoid duplicate tasks. When a "
+    "completion webhook reports finalTextTruncated=true, call *_task(env, task_id) to read "
+    "the full stored result. Otherwise use event-driven wait_seconds or the read-only CLI "
+    "waiter (`codex-orchestrator-mcp --config <cfg> --wait-task <task_id>`)."
 )
 
 

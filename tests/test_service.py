@@ -361,3 +361,59 @@ async def test_steer_and_cancel_active_turn(tmp_path) -> None:
         await orch.close()
         store.close()
         await fake.close()
+
+
+@pytest.mark.asyncio
+async def test_webhook_payload_bounds_long_final_text_and_interaction(tmp_path) -> None:
+    workspace = str(tmp_path)
+    fake = FakeCodexAppServer(cwd=workspace, hold_turn=True)
+    client = fake.make_client()
+    await client.initialize()
+    actor = Actor("mcp", "default", "owner", "default", role="admin")
+    store = Store(str(tmp_path / "tasks.sqlite3"))
+    emitted: list[dict[str, Any]] = []
+    env = Environment(
+        name="codex-host",
+        client=client,
+        workspaces={"sandbox": workspace},
+        admins={actor.key},
+    )
+    orch = Orchestrator(store, {"codex-host": env}, on_event=emitted.append)
+
+    try:
+        task = await orch.submit("codex-host", "sandbox", "generate long report", actor)
+        long_text = ("中文测试报告行：结果详情与证据汇总。\n" * 500) + ("x" * 2000)
+        orch._finish(task["id"], {"id": "turn-long", "status": "completed", "finalText": long_text})
+        assert len(emitted) == 1
+        payload = emitted[0]["payload"]
+        assert payload["finalTextTruncated"] is True
+        assert payload["finalTextBytes"] == len(long_text.encode("utf-8"))
+        assert len(payload["finalText"].encode("utf-8")) <= 1200
+        assert len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) <= 4096
+        assert len(json.dumps(payload, ensure_ascii=True).encode("utf-8")) <= 4096
+
+        stored = orch.task_view("codex-host", task["id"], actor)
+        assert stored["result"]["finalTextTruncated"] is True
+        assert len(stored["result"]["finalText"].encode("utf-8")) <= 8000
+        assert len(stored["result"]["finalText"].encode("utf-8")) > 4000
+
+        # Also verify oversized interaction webhook payloads stay bounded.
+        orch._emit_event(
+            {
+                "source": "codex",
+                "kind": "ticket.interaction_required",
+                "principal": actor.key,
+                "dedupeKey": "codex:t:interaction:1",
+                "timestamp": 1.0,
+                "payload": {
+                    "env": "codex-host",
+                    "taskId": task["id"],
+                    "params": {"command": "echo " + ("A" * 12000)},
+                },
+            }
+        )
+        assert len(json.dumps(emitted[1]["payload"], ensure_ascii=True).encode("utf-8")) <= 4096
+    finally:
+        await orch.close()
+        store.close()
+        await fake.close()
