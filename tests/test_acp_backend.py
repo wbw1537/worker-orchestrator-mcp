@@ -613,6 +613,20 @@ async def test_acp_skips_persisting_agent_thought_chunks(tmp_path: Path) -> None
                     },
                 },
             )
+        await adapter.handle_notification(
+            orch,
+            env,
+            "session/update",
+            {
+                "sessionId": result["thread_id"],
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-pending-stream",
+                    "status": "pending",
+                    "rawInput": {"content": "x" * 2048},
+                },
+            },
+        )
         after_count = store.db.execute(
             "SELECT count(*) FROM events WHERE task_id=?", (task["id"],)
         ).fetchone()[0]

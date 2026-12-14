@@ -232,6 +232,8 @@ class AcpBackendAdapter(BackendAdapter):
             return
         if kind == "agent_thought_chunk":
             return
+        if kind == "tool_call_update" and update.get("status") == "pending":
+            return
         # Persist structured lifecycle/plan/tool/mode updates without flooding SQLite.
         orch.store.event(task_id, {"method": method, "params": params})
 
