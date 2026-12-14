@@ -33,7 +33,10 @@ class CodexBackendAdapter(BackendAdapter):
             "sandbox": env.sandbox,
             "approval": env.approval,
             "approvalsReviewer": env.approvals_reviewer,
+            "modelOverride": True,
         }
+        if env.default_model:
+            info["defaultModel"] = env.default_model
         if env.host_label:
             info["configuredHost"] = env.host_label
         return info
@@ -50,11 +53,12 @@ class CodexBackendAdapter(BackendAdapter):
         model: str | None = None,
         execution_mode: str | None = None,
     ) -> None:
-        _ = (model, execution_mode)
+        _ = execution_mode
         key = (env.name, workspace)
         task = orch.store.task(task_id)
         if not task:
             return
+        chosen_model = model or task.get("model") or env.default_model
         if mode == "resume":
             try:
                 value = await env.client.request(
@@ -84,14 +88,17 @@ class CodexBackendAdapter(BackendAdapter):
         else:
             orch.store.update(task_id, thread_start_phase="dispatching")
             try:
+                start_params: dict[str, Any] = {
+                    "cwd": env.workspaces[workspace],
+                    "approvalPolicy": env.approval,
+                    "approvalsReviewer": env.approvals_reviewer,
+                    "sandbox": env.sandbox,
+                }
+                if chosen_model:
+                    start_params["model"] = chosen_model
                 value = await env.client.request(
                     "thread/start",
-                    {
-                        "cwd": env.workspaces[workspace],
-                        "approvalPolicy": env.approval,
-                        "approvalsReviewer": env.approvals_reviewer,
-                        "sandbox": env.sandbox,
-                    },
+                    start_params,
                     timeout=30,
                 )
             except Exception as exc:
@@ -126,13 +133,16 @@ class CodexBackendAdapter(BackendAdapter):
             return
         orch.store.update(task_id, turn_start_phase="dispatching")
         try:
+            turn_params: dict[str, Any] = {
+                "threadId": tid,
+                "clientUserMessageId": task_id,
+                "input": [{"type": "text", "text": task["input"]}],
+            }
+            if chosen_model:
+                turn_params["model"] = chosen_model
             turns = await env.client.request(
                 "turn/start",
-                {
-                    "threadId": tid,
-                    "clientUserMessageId": task_id,
-                    "input": [{"type": "text", "text": task["input"]}],
-                },
+                turn_params,
                 timeout=45,
             )
         except Exception as exc:

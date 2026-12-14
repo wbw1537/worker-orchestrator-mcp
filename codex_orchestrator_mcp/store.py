@@ -155,6 +155,14 @@ class Store:
         max_page_bytes: int = 65536,
     ) -> dict[str, Any]:
         """Return a bounded page. The caller must authorize the task before querying."""
+        if limit == 0:
+            has_more = bool(
+                self.db.execute(
+                    "SELECT 1 FROM events WHERE task_id=? AND seq>? LIMIT 1",
+                    (task_id, cursor),
+                ).fetchone()
+            )
+            return {"items": [], "nextCursor": cursor, "hasMore": has_more}
         rows = self.db.execute(
             "SELECT seq,payload FROM events WHERE task_id=? AND seq>? ORDER BY seq LIMIT ?",
             (task_id, cursor, limit + 1),

@@ -230,6 +230,8 @@ class AcpBackendAdapter(BackendAdapter):
                 if isinstance(chunk, str) and chunk:
                     orch._final_text[task_id] = orch._final_text.get(task_id, "") + chunk
             return
+        if kind == "agent_thought_chunk":
+            return
         # Persist structured lifecycle/plan/tool/mode updates without flooding SQLite.
         orch.store.event(task_id, {"method": method, "params": params})
 

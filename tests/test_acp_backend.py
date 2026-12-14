@@ -575,3 +575,49 @@ async def test_pi_reconnect_tasks_and_resume_without_mode_rpcs() -> None:
         await runtime.stop()
         await fake.close()
         await existing_client.close()
+
+
+async def test_acp_skips_persisting_agent_thought_chunks(tmp_path: Path) -> None:
+    fake = FakeAcpServer()
+    client = fake.make_client()
+    adapter = get_backend_adapter("pi")
+    await adapter.initialize_client(client, EnvironmentConfig("pi", "websocket", {"sandbox": "/w"}))
+    actor = Actor("mcp", "default", "owner", "c1", role="admin")
+    store = Store(str(tmp_path / "tasks.sqlite3"))
+    env = Environment(
+        name="pi",
+        client=client,
+        workspaces={"sandbox": "/w"},
+        backend="pi",
+        admins={actor.key},
+    )
+    orch = Orchestrator(store, {"pi": env})
+    try:
+        task = await orch.submit("pi", "sandbox", "think lots", actor)
+        result = await orch.wait_task("pi", task["id"], actor, wait_seconds=5)
+        assert result["status"] == "completed"
+        before_count = store.db.execute(
+            "SELECT count(*) FROM events WHERE task_id=?", (task["id"],)
+        ).fetchone()[0]
+        orch._listeners[("pi", result["thread_id"])] = task["id"]
+        for tok in ("The", " user", " asked", " a", " question"):
+            await adapter.handle_notification(
+                orch,
+                env,
+                "session/update",
+                {
+                    "sessionId": result["thread_id"],
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": tok},
+                    },
+                },
+            )
+        after_count = store.db.execute(
+            "SELECT count(*) FROM events WHERE task_id=?", (task["id"],)
+        ).fetchone()[0]
+        assert after_count == before_count
+    finally:
+        await orch.close()
+        store.close()
+        await fake.close()

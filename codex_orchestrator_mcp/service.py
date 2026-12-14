@@ -758,9 +758,9 @@ class Orchestrator:
         if (
             isinstance(limit, bool)
             or not isinstance(limit, int)
-            or not 1 <= limit <= MAX_EVENT_PAGE
+            or not 0 <= limit <= MAX_EVENT_PAGE
         ):
-            raise ValueError(f"limit must be between 1 and {MAX_EVENT_PAGE}")
+            raise ValueError(f"limit must be between 0 and {MAX_EVENT_PAGE}")
         if (
             isinstance(interaction_offset, bool)
             or not isinstance(interaction_offset, int)

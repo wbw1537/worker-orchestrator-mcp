@@ -227,7 +227,8 @@ def _tool_definitions(
                 "Dispatch a task to a configured worker environment and workspace alias. "
                 "Include a clear objective, allowed scope, and verification criteria (Mandate). "
                 "Use mode='resume' with an owned thread_id to continue an existing session/thread. "
-                "For ACP/AGY environments, optionally pass model and execution_mode. "
+                "For Codex and ACP/AGY environments, optionally pass model; for ACP/AGY, "
+                "optionally pass execution_mode. "
                 "Optionally set wait_seconds (0-300) to wait for completion or a pending "
                 "interaction, or 0 to return immediately with the task ID."
             ),
@@ -261,7 +262,9 @@ def _tool_definitions(
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 128,
-                        "description": "Optional backend model ID override (e.g. for ACP/AGY).",
+                        "description": (
+                            "Optional backend model ID override (supported on Codex and ACP/AGY)."
+                        ),
                     },
                     "execution_mode": {
                         "type": "string",
@@ -311,7 +314,15 @@ def _tool_definitions(
                         "default": 0,
                     },
                     "cursor": {"type": "integer", "minimum": 0, "default": 0},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 50,
+                        "default": 20,
+                        "description": (
+                            "Max events to return (0 omits events for compact final-result reads)."
+                        ),
+                    },
                     "interaction_offset": {"type": "integer", "minimum": 0, "default": 0},
                 },
                 "required": ["env", "task_id"],

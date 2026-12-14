@@ -31,6 +31,8 @@ class FakeCodexAppServer:
         self.release_turn = asyncio.Event()
         self.steered_inputs: list[Any] = []
         self.approval_decisions: list[Any] = []
+        self.thread_start_params: list[dict[str, Any]] = []
+        self.turn_start_params: list[dict[str, Any]] = []
         self.threads: dict[str, list[dict[str, Any]]] = {}
         self._thread_seq = 0
         self._turn_seq = 0
@@ -102,6 +104,7 @@ class FakeCodexAppServer:
         if method == "initialize":
             return {"serverInfo": {"name": "fake-codex", "version": "0.169.1"}}
         if method == "thread/start":
+            self.thread_start_params.append(dict(params))
             self._thread_seq += 1
             tid = f"thread-{self._thread_seq}"
             self.threads[tid] = []
@@ -122,6 +125,7 @@ class FakeCodexAppServer:
                 "sandbox": {"type": "workspaceWrite", "writableRoots": [], "networkAccess": False},
             }
         if method == "turn/start":
+            self.turn_start_params.append(dict(params))
             self._turn_seq += 1
             tid = params["threadId"]
             turn_id = f"turn-{self._turn_seq}"
@@ -413,6 +417,56 @@ async def test_webhook_payload_bounds_long_final_text_and_interaction(tmp_path) 
             }
         )
         assert len(json.dumps(emitted[1]["payload"], ensure_ascii=True).encode("utf-8")) <= 4096
+    finally:
+        await orch.close()
+        store.close()
+        await fake.close()
+
+
+@pytest.mark.asyncio
+async def test_codex_forwards_model_override_and_compact_task_view_limit_zero(tmp_path) -> None:
+    workspace = str(tmp_path)
+    fake = FakeCodexAppServer(cwd=workspace)
+    client = fake.make_client()
+    await client.initialize()
+    actor = Actor("mcp", "default", "owner", "default", role="admin")
+    store = Store(str(tmp_path / "tasks.sqlite3"))
+    env = Environment(
+        name="codex-host",
+        client=client,
+        workspaces={"sandbox": workspace},
+        admins={actor.key},
+        default_model="gpt-6.2-sol",
+    )
+    orch = Orchestrator(store, {"codex-host": env})
+
+    try:
+        envs = orch.list_environments(actor)
+        assert envs[0]["execution"]["modelOverride"] is True
+        assert envs[0]["execution"]["defaultModel"] == "gpt-6.2-sol"
+
+        t1 = await orch.submit(
+            "codex-host", "sandbox", "override model", actor, model="gpt-6-luna"
+        )
+        v1 = await orch.wait_task("codex-host", t1["id"], actor, wait_seconds=5, limit=0)
+        assert v1["status"] == "completed"
+        assert fake.thread_start_params[0].get("model") == "gpt-6-luna"
+        assert fake.turn_start_params[0].get("model") == "gpt-6-luna"
+        assert v1["events"]["items"] == []
+        assert v1["events"]["hasMore"] is True
+        assert v1["result"]["finalText"]
+
+        t2 = await orch.submit(
+            "codex-host",
+            "sandbox",
+            "resume with default",
+            actor,
+            mode="resume",
+            thread_id=v1["thread_id"],
+        )
+        v2 = await orch.wait_task("codex-host", t2["id"], actor, wait_seconds=5)
+        assert v2["status"] == "completed"
+        assert fake.turn_start_params[1].get("model") == "gpt-6.2-sol"
     finally:
         await orch.close()
         store.close()
