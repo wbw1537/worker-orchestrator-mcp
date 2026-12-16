@@ -8,7 +8,7 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -906,7 +906,9 @@ class Orchestrator:
             if row["thread_id"]
         ]
 
-    async def _hold_recovered(self, task: dict[str, Any], env: Environment) -> None:
+    async def _hold_recovered(
+        self, task: dict[str, Any], env: Environment, on_complete: Callable[[], Awaitable[None]]
+    ) -> None:
         key = (env.name, task["workspace"])
         lock = self._locks.setdefault(key, asyncio.Lock())
         ready = asyncio.Event()
@@ -918,6 +920,7 @@ class Orchestrator:
                 ready.set()
                 await waiter
                 self._completion.pop(task["id"], None)
+                await on_complete()
 
         job = asyncio.create_task(hold())
         self._tasks.add(job)

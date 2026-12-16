@@ -34,6 +34,8 @@ class FakeCodexAppServer:
         self.thread_start_params: list[dict[str, Any]] = []
         self.turn_start_params: list[dict[str, Any]] = []
         self.threads: dict[str, list[dict[str, Any]]] = {}
+        self.unsubscribed: list[str] = []
+        self.thread_methods: list[str] = []
         self._thread_seq = 0
         self._turn_seq = 0
         self._c2s: asyncio.Queue[bytes] = asyncio.Queue()
@@ -103,6 +105,8 @@ class FakeCodexAppServer:
     async def _handle(self, method: str, params: dict[str, Any]) -> Any:
         if method == "initialize":
             return {"serverInfo": {"name": "fake-codex", "version": "0.169.1"}}
+        if method.startswith("thread/"):
+            self.thread_methods.append(method)
         if method == "thread/start":
             self.thread_start_params.append(dict(params))
             self._thread_seq += 1
@@ -124,6 +128,13 @@ class FakeCodexAppServer:
                 "approvalsReviewer": self.approvals_reviewer,
                 "sandbox": {"type": "workspaceWrite", "writableRoots": [], "networkAccess": False},
             }
+        if method == "thread/unsubscribe":
+            self.unsubscribed.append(params["threadId"])
+            return {"status": "unsubscribed"}
+        if method == "thread/turns/list":
+            return {"data": self.threads[params["threadId"]]}
+        if method == "thread/items/list":
+            return {"data": []}
         if method == "turn/start":
             self.turn_start_params.append(dict(params))
             self._turn_seq += 1
@@ -273,6 +284,12 @@ async def test_submit_resume_auto_review_and_events(tmp_path) -> None:
         assert view2["thread_id"] == view1["thread_id"]
         assert view2["result"]["finalText"] == "done: step 2"
         assert [e["kind"] for e in emitted] == ["ticket.completed", "ticket.completed"]
+        await asyncio.gather(*orch._tasks)
+        assert fake.unsubscribed == [view1["thread_id"], view2["thread_id"]]
+        assert fake.thread_methods == [
+            "thread/start", "thread/unsubscribe", "thread/resume", "thread/unsubscribe"
+        ]
+        assert not orch._listeners
     finally:
         await orch.close()
         store.close()
@@ -345,6 +362,7 @@ async def test_steer_and_cancel_active_turn(tmp_path) -> None:
                 break
             await asyncio.sleep(0.01)
         assert view["turn_id"]
+        assert not fake.unsubscribed
 
         await orch.act(
             "codex-host",
@@ -361,6 +379,8 @@ async def test_steer_and_cancel_active_turn(tmp_path) -> None:
         await orch.act("codex-host", task["id"], actor, "cancel")
         done = await orch.wait_task("codex-host", task["id"], actor, wait_seconds=5)
         assert done["status"] == "interrupted"
+        await asyncio.gather(*orch._tasks)
+        assert fake.unsubscribed == [view["thread_id"]]
     finally:
         await orch.close()
         store.close()
@@ -467,6 +487,85 @@ async def test_codex_forwards_model_override_and_compact_task_view_limit_zero(tm
         v2 = await orch.wait_task("codex-host", t2["id"], actor, wait_seconds=5)
         assert v2["status"] == "completed"
         assert fake.turn_start_params[1].get("model") == "gpt-6.2-sol"
+    finally:
+        await orch.close()
+        store.close()
+        await fake.close()
+
+
+@pytest.mark.parametrize("status", ["failed", "running"])
+async def test_recovered_codex_unsubscribes_only_on_terminal_turn(tmp_path, status) -> None:
+    fake = FakeCodexAppServer(cwd=str(tmp_path))
+    actor = Actor("mcp", "default", "owner", "default", role="admin")
+    store = Store(":memory:")
+    env = Environment("host", fake.make_client(), {"ws": str(tmp_path)}, admins={actor.key})
+    orch = Orchestrator(store, {"host": env})
+    task = store.create_task(
+        env="host",
+        actor=actor.key,
+        platform=actor.platform,
+        umo=actor.umo,
+        cid=actor.conversation_id,
+        workspace="ws",
+        text="recover",
+        request_key=None,
+    )
+    store.update(task["id"], thread_id="t", turn_id="u", status="reconnecting")
+    fake.threads["t"] = [{"id": "u", "status": status}]
+    try:
+        await orch.recover()
+        if status == "running":
+            assert not fake.unsubscribed
+            await fake._send(
+                {
+                    "method": "turn/completed",
+                    "params": {"threadId": "t", "turn": {"id": "u", "status": "failed"}},
+                }
+            )
+        await asyncio.wait_for(asyncio.gather(*orch._tasks), timeout=1)
+        assert store.task(task["id"])["status"] == "failed"
+        assert fake.unsubscribed == ["t"]
+        assert not orch._listeners
+    finally:
+        await orch.close()
+        store.close()
+        await fake.close()
+
+
+@pytest.mark.parametrize("scenario", ["completed", "unknown", "policy_mismatch"])
+async def test_codex_cleanup_preserves_task_outcome(tmp_path, scenario) -> None:
+    fake = FakeCodexAppServer(cwd="wrong" if scenario == "policy_mismatch" else str(tmp_path))
+    actor = Actor("mcp", "default", "owner", "default", role="admin")
+    store = Store(":memory:")
+    env = Environment("host", fake.make_client(), {"ws": str(tmp_path)}, admins={actor.key})
+    orch = Orchestrator(store, {"host": env})
+    handle = fake._handle
+
+    async def respond(method, params):
+        if method == "turn/start":
+            if scenario == "unknown":
+                raise RuntimeError("lost response")
+            return {"turn": {"id": "u", "status": "completed"}}
+        if method == "thread/unsubscribe":
+            fake.unsubscribed.append(params["threadId"])
+            raise RuntimeError("unsupported")
+        return await handle(method, params)
+
+    fake._handle = respond
+    try:
+        task = await orch.submit("host", "ws", "work", actor)
+        await asyncio.wait_for(asyncio.gather(*orch._tasks), timeout=1)
+        current = store.task(task["id"])
+        if scenario == "unknown":
+            assert current["status"] == "submission_unknown"
+            assert not fake.unsubscribed
+        elif scenario == "policy_mismatch":
+            assert current["status"] == "failed"
+            assert fake.unsubscribed == ["thread-1"]
+        else:
+            assert current["status"] == "completed"
+            assert fake.unsubscribed == [current["thread_id"]]
+            assert not orch._listeners
     finally:
         await orch.close()
         store.close()
