@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from typing import TYPE_CHECKING, Any
 
 from ..sessions import preview
@@ -13,6 +14,8 @@ if TYPE_CHECKING:
     from ..config import EnvironmentConfig
     from ..service import Environment, Orchestrator
     from ..transport import JsonRpcClient
+
+logger = logging.getLogger(__name__)
 
 
 class CodexBackendAdapter(BackendAdapter):
@@ -102,6 +105,24 @@ class CodexBackendAdapter(BackendAdapter):
         cursor = page.get("nextCursor")
         return {"sessions": sessions, "hasMore": bool(cursor), "nextCursor": cursor}
 
+    async def _unsubscribe(
+        self, orch: Orchestrator, env: Environment, task_id: str, tid: str
+    ) -> None:
+        # Run outside the notification reader, before another turn can resume this thread.
+        key = (env.name, tid)
+        if orch._listeners.get(key, task_id) != task_id:
+            return
+        orch._listeners.pop(key, None)
+        orch._early_events.pop(task_id, None)
+        orch._final_text.pop(task_id, None)
+        if env.client.is_closed:
+            return
+        try:
+            await env.client.request("thread/unsubscribe", {"threadId": tid}, timeout=5)
+        except Exception as exc:
+            # A cleanup failure must never change a durable terminal result.
+            logger.warning("thread/unsubscribe failed for %s (%s)", tid, type(exc).__name__)
+
     async def run_task(
         self,
         orch: Orchestrator,
@@ -137,12 +158,14 @@ class CodexBackendAdapter(BackendAdapter):
                 orch._fail_without_turn(task_id, f"owned thread resume failed: {exc}")
                 return
             tid = value.get("thread", {}).get("id") if isinstance(value, dict) else None
+            thread_status = value.get("thread", {}).get("status", {}).get("type") if tid else None
             if tid != thread_id or not orch._effective_policy_matches(value, env, workspace):
                 orch._fail_without_turn(
                     task_id, "resumed thread identity or effective policy mismatch"
                 )
+                if tid and tid == thread_id and thread_status == "idle":
+                    await self._unsubscribe(orch, env, task_id, tid)
                 return
-            thread_status = value.get("thread", {}).get("status", {}).get("type")
             if thread_status != "idle":
                 orch._fail_without_turn(task_id, "owned native thread is active or unavailable")
                 return
@@ -179,6 +202,8 @@ class CodexBackendAdapter(BackendAdapter):
                 orch._fail_without_turn(
                     task_id, "native effective cwd/policy differs from configured policy"
                 )
+                if value["thread"].get("status", {}).get("type") == "idle":
+                    await self._unsubscribe(orch, env, task_id, tid)
                 return
         orch.store.update(task_id, thread_id=tid)
         orch._listeners[(env.name, tid)] = task_id
@@ -191,6 +216,7 @@ class CodexBackendAdapter(BackendAdapter):
             "interrupted",
         }:
             orch._completion.pop(task_id, None)
+            await self._unsubscribe(orch, env, task_id, tid)
             return
         orch.store.update(task_id, turn_start_phase="dispatching")
         try:
@@ -227,6 +253,7 @@ class CodexBackendAdapter(BackendAdapter):
         elif not waiter.done():
             await waiter
         orch._completion.pop(task_id, None)
+        await self._unsubscribe(orch, env, task_id, tid)
 
     async def handle_notification(
         self, orch: Orchestrator, env: Environment, method: str, params: Any
@@ -523,12 +550,17 @@ class CodexBackendAdapter(BackendAdapter):
             orch._finish(task["id"], matching)
             orch._reservation_events.setdefault(key, asyncio.Event()).set()
             orch._uncertain.pop(key, None)
+            # A live waiter owns cleanup when reconnecting in the same process.
+            if task["id"] not in orch._completion:
+                await self._unsubscribe(orch, env, task["id"], task["thread_id"])
             return False, None
         if matching:
             orch._listeners[(env.name, task["thread_id"])] = task["id"]
             orch.store.update(task["id"], turn_id=matching.get("id"), status="running")
             if task["id"] not in orch._completion:
-                await orch._hold_recovered(task, env)
+                await orch._hold_recovered(
+                    task, env, lambda: self._unsubscribe(orch, env, task["id"], task["thread_id"])
+                )
             return False, None
         if task["turn_start_phase"] == "not_started":
             orch.store.update(
