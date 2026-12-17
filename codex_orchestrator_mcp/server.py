@@ -21,6 +21,7 @@ from . import __version__
 from .backends import VALID_ACP_MODES, get_backend_adapter
 from .config import EnvironmentConfig, ServerConfig
 from .service import MAX_WAIT_SECONDS, Actor, Environment, Orchestrator
+from .sessions import DEFAULT_SESSION_LIMIT, MAX_QUERY, MAX_SESSION_LIMIT
 from .store import Store
 from .transport import JsonRpcClient, connect_stdio, connect_websocket
 from .webhook import WebhookDispatcher
@@ -124,6 +125,7 @@ class OrchestratorRuntime:
                     workspaces=dict(env_cfg.workspaces),
                     backend=env_cfg.backend,
                     admins=set(env_cfg.admins),
+                    native_history_workspaces=env_cfg.native_history_workspaces,
                     allowlist=set(env_cfg.allowlist),
                     sandbox=env_cfg.sandbox,
                     approval=env_cfg.approval,
@@ -332,11 +334,37 @@ def _tool_definitions(
         types.Tool(
             name=f"{p}_sessions",
             description=(
-                "List this actor's owned sessions/threads and recent tasks in an environment."
+                "Find owned threads by prompt or final answer across all tasks. Returns one "
+                "row per thread with firstPrompt, latestPrompt, summary (latest reply excerpt) "
+                "and latest taskId. Use threadId for resume only after identifying the thread. "
+                "Optional native scope lists read-only Codex history by title in a workspace "
+                "listed in nativeHistoryWorkspaces. Follow nextCursor even on empty pages."
             ),
             inputSchema={
                 "type": "object",
-                "properties": {"env": env_prop},
+                "properties": {
+                    "env": env_prop,
+                    "workspace": {"type": "string", "minLength": 1},
+                    "query": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_QUERY,
+                        "description": "Literal substring, e.g. browser or 浏览器.",
+                    },
+                    "scope": {"type": "string", "enum": ["owned", "native"], "default": "owned"},
+                    "archived": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Native only. Select archived threads.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_SESSION_LIMIT,
+                        "default": DEFAULT_SESSION_LIMIT,
+                    },
+                    "cursor": {"type": "string", "minLength": 1, "maxLength": 2048},
+                },
                 "required": ["env"],
                 "additionalProperties": False,
             },
@@ -489,7 +517,16 @@ def build_mcp_server(
             )
 
         if name == f"{p}_sessions":
-            return {"sessions": orch.sessions(arguments["env"], actor)}
+            return await orch.sessions(
+                arguments["env"],
+                actor,
+                workspace=arguments.get("workspace"),
+                query=arguments.get("query", ""),
+                scope=arguments.get("scope", "owned"),
+                archived=arguments.get("archived", False),
+                limit=arguments.get("limit", DEFAULT_SESSION_LIMIT),
+                cursor=arguments.get("cursor"),
+            )
 
         if name == f"{p}_cancel":
             await orch.act(arguments["env"], arguments["task_id"], actor, "cancel")

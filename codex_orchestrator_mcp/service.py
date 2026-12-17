@@ -14,6 +14,7 @@ from typing import Any
 
 from .backends import VALID_ACP_MODES, BackendAdapter, get_backend_adapter
 from .bounds import bounded_text, bounded_value, json_size
+from .sessions import DEFAULT_SESSION_LIMIT, MAX_QUERY, MAX_SESSION_LIMIT, owned_sessions
 from .store import Store
 from .transport import JsonRpcClient
 
@@ -63,6 +64,7 @@ class Environment:
     host_label: str | None = None
     transport_kind: str = "websocket"
     generation: int = 1
+    native_history_workspaces: tuple[str, ...] = ()
 
     @property
     def adapter(self) -> BackendAdapter:
@@ -122,9 +124,14 @@ class Orchestrator:
             bounded["paramsTruncated"] = True
         if "error" in bounded and bounded["error"] is not None:
             bounded["error"] = bounded_value(bounded["error"], MAX_WEBHOOK_ERROR_BYTES)
-        if isinstance(bounded.get("finalText"), str) and json_size(bounded) > MAX_WEBHOOK_PAYLOAD_BYTES:
+        if (
+            isinstance(bounded.get("finalText"), str)
+            and json_size(bounded) > MAX_WEBHOOK_PAYLOAD_BYTES
+        ):
             for limit in (600, 256, 0):
-                bounded["finalText"] = bounded_text(bounded["finalText"], limit) if limit > 0 else ""
+                bounded["finalText"] = (
+                    bounded_text(bounded["finalText"], limit) if limit > 0 else ""
+                )
                 bounded["finalTextTruncated"] = True
                 if json_size(bounded) <= MAX_WEBHOOK_PAYLOAD_BYTES:
                     break
@@ -151,8 +158,12 @@ class Orchestrator:
         except Exception as exc:
             logger.warning("Async event callback failed: %s", exc)
 
+    @staticmethod
+    def _admin(env: Environment, actor: Actor) -> bool:
+        return actor.role == "admin" or actor.key in env.admins
+
     def _allowed(self, env: Environment, actor: Actor) -> bool:
-        return actor.role == "admin" or actor.key in env.admins or actor.key in env.allowlist
+        return self._admin(env, actor) or actor.key in env.allowlist
 
     def _check(self, env_name: str, actor: Actor) -> Environment:
         env = self.environments.get(env_name)
@@ -183,6 +194,9 @@ class Orchestrator:
                     "backend": env.backend,
                     "workspaces": sorted(env.workspaces.keys()),
                     "execution": env.adapter.describe_execution(env),
+                    "nativeHistoryWorkspaces": (
+                        sorted(env.native_history_workspaces) if self._admin(env, actor) else []
+                    ),
                 }
             )
         return items
@@ -889,22 +903,48 @@ class Orchestrator:
             interaction_offset=interaction_offset,
         )
 
-    def sessions(self, env_name: str, actor: Actor) -> list[dict[str, Any]]:
-        self._check(env_name, actor)
-        return [
-            {
-                "threadId": row["thread_id"],
-                "workspace": row["workspace"],
-                "taskId": row["id"],
-                "status": row["status"],
-                "updated": row["updated"],
-            }
-            for row in self.store.db.execute(
-                "SELECT * FROM tasks WHERE env=? AND actor=? AND cid=? ORDER BY created DESC",
-                (env_name, actor.key, actor.conversation_id),
+    async def sessions(
+        self,
+        env_name: str,
+        actor: Actor,
+        *,
+        workspace: str | None = None,
+        query: str = "",
+        scope: str = "owned",
+        archived: bool = False,
+        limit: int = DEFAULT_SESSION_LIMIT,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
+        env = self._check(env_name, actor)
+        if workspace is not None and workspace not in env.workspaces:
+            raise ValueError("unknown workspace alias")
+        if type(limit) is not int or not 1 <= limit <= MAX_SESSION_LIMIT:
+            raise ValueError(f"limit must be between 1 and {MAX_SESSION_LIMIT}")
+        if len(query) > MAX_QUERY or (query and not query.strip()):
+            raise ValueError("invalid session query")
+        if scope == "native":
+            if (
+                env.backend != "codex"
+                or not self._admin(env, actor)
+                or not workspace
+                or workspace not in env.native_history_workspaces
+            ):
+                raise PermissionError("choose an authorized nativeHistoryWorkspaces alias")
+            return await env.adapter.native_sessions(
+                self, env, workspace, query.strip(), archived, limit, cursor
             )
-            if row["thread_id"]
-        ]
+        if scope != "owned" or archived:
+            raise ValueError("archived is only available for scope=native")
+        return owned_sessions(
+            self.store.db,
+            env_name,
+            actor.key,
+            actor.conversation_id,
+            workspace=workspace,
+            query=query.strip(),
+            limit=limit,
+            cursor=cursor,
+        )
 
     async def _hold_recovered(self, task: dict[str, Any], env: Environment) -> None:
         key = (env.name, task["workspace"])

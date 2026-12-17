@@ -6,6 +6,7 @@ import asyncio
 import json
 from typing import TYPE_CHECKING, Any
 
+from ..sessions import preview
 from .base import BackendAdapter
 
 if TYPE_CHECKING:
@@ -40,6 +41,66 @@ class CodexBackendAdapter(BackendAdapter):
         if env.host_label:
             info["configuredHost"] = env.host_label
         return info
+
+    async def native_sessions(
+        self,
+        orch: Orchestrator,
+        env: Environment,
+        workspace: str,
+        query: str,
+        archived: bool,
+        limit: int,
+        cursor: str | None,
+    ) -> dict[str, Any]:
+        cwd = env.workspaces[workspace]
+        page = await env.client.request(
+            "thread/list",
+            {
+                "cwd": cwd,
+                "currentAccountOnly": True,
+                "modelProviders": [],
+                "sortKey": "updated_at",
+                "sourceKinds": ["cli", "vscode", "appServer"],
+                "searchTerm": query or None,
+                "archived": archived,
+                "limit": limit,
+                "cursor": cursor,
+            },
+            timeout=15,
+        )
+        # Recheck the path locally. A host listing must never bypass task ownership.
+        threads = [
+            t
+            for t in page["data"][:limit]
+            if t.get("cwd") == cwd and isinstance(t.get("id"), str) and t["id"]
+        ]
+        tracked = {
+            row[0]
+            for row in orch.store.db.execute(
+                "SELECT DISTINCT thread_id FROM tasks WHERE thread_id IN "
+                "(SELECT value FROM json_each(?))",
+                (json.dumps([t["id"] for t in threads]),),
+            )
+        }
+        sessions = []
+        for t in threads:
+            if t["id"] in tracked:
+                continue
+            prompt = t.get("preview") or ""
+            sessions.append(
+                {
+                    "threadId": t["id"],
+                    "workspace": workspace,
+                    "title": preview(t.get("name") or prompt, 72),
+                    "firstPrompt": preview(prompt, 180),
+                    "updated": t.get("updatedAt"),
+                    "created": t.get("createdAt"),
+                    "status": (t.get("status") or {}).get("type"),
+                    "readOnly": True,
+                }
+            )
+        cursor = page.get("nextCursor")
+        return {"sessions": sessions, "hasMore": bool(cursor), "nextCursor": cursor}
 
     async def run_task(
         self,

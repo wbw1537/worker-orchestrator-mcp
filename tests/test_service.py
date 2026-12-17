@@ -272,6 +272,14 @@ async def test_submit_resume_auto_review_and_events(tmp_path) -> None:
         assert view2["status"] == "completed"
         assert view2["thread_id"] == view1["thread_id"]
         assert view2["result"]["finalText"] == "done: step 2"
+        page = await orch.sessions("codex-host", actor, query="step 1")
+        [thread] = page["sessions"]
+        assert thread["taskId"] == t2["id"]
+        assert thread["taskCount"] == 2
+        assert thread["title"] == thread["firstPrompt"] == "step 1"
+        assert thread["latestPrompt"] == "step 2"
+        assert thread["summary"] == "done: step 2"
+        assert thread["match"]["taskId"] == t1["id"]
         assert [e["kind"] for e in emitted] == ["ticket.completed", "ticket.completed"]
     finally:
         await orch.close()

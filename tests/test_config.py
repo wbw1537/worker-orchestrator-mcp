@@ -103,3 +103,21 @@ def test_webhook_config_requires_private_opt_in_for_remote_http() -> None:
         private_http_opt_in=True,
     ).validate()
     WebhookConfig(url="http://127.0.0.1:4180/internal/v1/triggers").validate()
+
+
+def test_native_history_requires_configured_codex_aliases(tmp_path: Path) -> None:
+    data = _base_config(tmp_path)
+    env = data["environments"][0]
+    cfg_path = tmp_path / "config.json"
+    for value in ("sandbox", ["missing"], [123]):
+        env["native_history_workspaces"] = value
+        cfg_path.write_text(json.dumps(data))
+        with pytest.raises(ValueError, match="native_history_workspaces"):
+            load_config(cfg_path)
+    env["native_history_workspaces"] = ["sandbox"]
+    cfg_path.write_text(json.dumps(data))
+    assert load_config(cfg_path).environments[0].native_history_workspaces == ("sandbox",)
+    env["backend"] = "agy"
+    cfg_path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="native_history_workspaces"):
+        load_config(cfg_path)

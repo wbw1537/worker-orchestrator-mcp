@@ -184,6 +184,16 @@ async def test_streamable_http_auth_tools_approval_and_webhook(tmp_path) -> None
             sessions = json.loads(sessions_res.content[0].text)["sessions"]
             assert len(sessions) == 1
             assert sessions[0]["taskId"] == task_id
+            assert sessions[0]["summary"] == "done: implement feature X"
+            search = await session.call_tool(
+                "codex_sessions",
+                {"env": "codex-host", "workspace": "sandbox", "query": "FEATURE", "limit": 1},
+            )
+            page = json.loads(search.content[0].text)
+            assert page["sessions"][0]["match"]["taskId"] == task_id
+            assert page["nextCursor"] is None
+            invalid = await session.call_tool("codex_sessions", {"env": "codex-host", "limit": 0})
+            assert invalid.isError
 
         # Ensure background webhooks were delivered with auth header.
         assert runtime.webhook is not None

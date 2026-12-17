@@ -30,6 +30,18 @@ class BackendAdapter(ABC):
     def describe_execution(self, env: Environment) -> dict[str, Any]:
         """Return backend-specific execution policy metadata for list_environments."""
 
+    async def native_sessions(
+        self,
+        orch: Orchestrator,
+        env: Environment,
+        workspace: str,
+        query: str,
+        archived: bool,
+        limit: int,
+        cursor: str | None,
+    ) -> dict[str, Any]:
+        raise ValueError("native history is unavailable for this backend")
+
     @abstractmethod
     async def run_task(
         self,

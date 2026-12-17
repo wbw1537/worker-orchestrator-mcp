@@ -32,6 +32,8 @@ class Store:
           model TEXT, execution_mode TEXT);
         CREATE UNIQUE INDEX IF NOT EXISTS task_request_dedupe
           ON tasks(env,actor,request_key) WHERE request_key IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS task_sessions
+          ON tasks(env,actor,cid,workspace,thread_id,created);
         CREATE TABLE IF NOT EXISTS interactions(
           id TEXT PRIMARY KEY, task_id TEXT NOT NULL, generation INTEGER NOT NULL,
           method TEXT NOT NULL, params TEXT NOT NULL, state TEXT NOT NULL,

@@ -36,6 +36,7 @@ class EnvironmentConfig:
     approvals_reviewer: str = "user"
     default_mode: str | None = None
     default_model: str | None = None
+    native_history_workspaces: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -135,6 +136,14 @@ def load_config(path: str | Path) -> ServerConfig:
                 raise ValueError(f"workspace path for {alias} must be absolute")
             clean_workspaces[alias.strip()] = target
 
+        native_history = item.get("native_history_workspaces", [])
+        if (
+            not isinstance(native_history, list)
+            or any(not isinstance(w, str) or w not in clean_workspaces for w in native_history)
+            or (native_history and backend != "codex")
+        ):
+            raise ValueError(f"invalid native_history_workspaces in environment {name}")
+
         sandbox = str(item.get("sandbox", "workspace-write"))
         if sandbox not in VALID_SANDBOXES:
             raise ValueError(f"unsupported sandbox {sandbox!r} in environment {name}")
@@ -178,6 +187,7 @@ def load_config(path: str | Path) -> ServerConfig:
                 token_file=item.get("token_file"),
                 private_ws_opt_in=bool(item.get("private_ws_opt_in", False)),
                 required=required,
+                native_history_workspaces=tuple(native_history),
                 host_label=item.get("host_label"),
                 admins=tuple(admins),
                 allowlist=tuple(allowlist),
